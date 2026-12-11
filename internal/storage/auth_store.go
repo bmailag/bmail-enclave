@@ -51,6 +51,24 @@ const (
 	StatusDeletionPending = "deletion_pending"
 )
 
+// ReactivatesOnPayment reports whether a successful renewal payment should
+// set the user back to active: every state of the payment-lapse lifecycle
+// (payment_failed → lapsed_to_free → prune_warned → pruning). Without the
+// lapse states, a user who pays after day 30 stays lapsed (BMA-44).
+//
+// 'suspended' counts only when payment_failed_at is set, i.e. a row the
+// removed legacy payment job suspended. New suspensions (abuse freeze,
+// dispute, admin) clear payment_failed_at, so a renewal never lifts them.
+func ReactivatesOnPayment(u *User) bool {
+	switch u.AccountStatus {
+	case StatusPaymentFailed, StatusLapsedToFree, StatusPruneWarned, StatusPruning:
+		return true
+	case StatusSuspended:
+		return u.PaymentFailedAt != nil
+	}
+	return false
+}
+
 // tokenHMACKey is the server-side HMAC key for session and refresh token hashing.
 // Must be set via InitTokenHMACKey before any session operations.
 // If nil, falls back to plain SHA-256 (development only).
@@ -349,6 +367,9 @@ func (s *AuthStore) GetUserByAddress(ctx context.Context, address string) (*User
 	return u, nil
 }
 
+// ErrUserNotFound is wrapped by GetUserByID when no user has the given ID.
+var ErrUserNotFound = errors.New("user not found")
+
 // GetUserByID looks up a user by their UUID.
 func (s *AuthStore) GetUserByID(ctx context.Context, userID uuid.UUID) (*User, error) {
 	u := &User{}
@@ -381,7 +402,7 @@ func (s *AuthStore) GetUserByID(ctx context.Context, userID uuid.UUID) (*User, e
 		&u.LastActivityAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, fmt.Errorf("user not found: %s", userID)
+		return nil, fmt.Errorf("%w: %s", ErrUserNotFound, userID)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("get user by id: %w", err)
@@ -1129,12 +1150,18 @@ var validAccountStatuses = map[string]bool{
 
 // UpdateAccountStatus sets a user's account status.
 // Only known status values are accepted to prevent invalid state transitions.
+// Setting 'active' or 'suspended' also clears payment_failed_at. After
+// 'active' the failure is resolved; a 'suspended' set here is an admin or
+// dispute action, not a payment lapse. Either way a stale timestamp must not
+// drive a later lifecycle step or let a renewal lift the suspension (BMA-44).
 func (s *AuthStore) UpdateAccountStatus(ctx context.Context, userID uuid.UUID, status string) error {
 	if !validAccountStatuses[status] {
 		return fmt.Errorf("invalid account status: %q", status)
 	}
 	_, err := s.DB.Pool.Exec(ctx,
-		`UPDATE users SET account_status = $2 WHERE user_id = $1`,
+		`UPDATE users SET account_status = $2,
+		        payment_failed_at = CASE WHEN $2 IN ('active', 'suspended') THEN NULL ELSE payment_failed_at END
+		 WHERE user_id = $1`,
 		userID, status)
 	if err != nil {
 		return fmt.Errorf("update account status: %w", err)
@@ -1160,9 +1187,11 @@ func (s *AuthStore) SetUserStripeCustomerID(ctx context.Context, userID uuid.UUI
 }
 
 // SetUserStripeSubscriptionID stores the Stripe subscription ID on a user.
+// An empty subID clears it to NULL, so "no subscription" has one form
+// (queries test IS NULL; an empty string used to slip past them).
 func (s *AuthStore) SetUserStripeSubscriptionID(ctx context.Context, userID uuid.UUID, subID string) error {
 	_, err := s.DB.Pool.Exec(ctx,
-		`UPDATE users SET stripe_subscription_id = $2 WHERE user_id = $1`,
+		`UPDATE users SET stripe_subscription_id = NULLIF($2, '') WHERE user_id = $1`,
 		userID, subID)
 	return err
 }
@@ -1212,34 +1241,12 @@ func (s *AuthStore) GetUserByStripeCustomerID(ctx context.Context, customerID st
 		&u.PublicKeyKEM,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, fmt.Errorf("user not found for stripe customer: %s", customerID)
+		return nil, fmt.Errorf("%w: stripe customer %s", ErrUserNotFound, customerID)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("get user by stripe customer: %w", err)
 	}
 	return u, nil
-}
-
-// TransitionPaymentFailedAccounts moves accounts through the payment failure lifecycle:
-// payment_failed > 30 days → suspended (stops receiving mail)
-// suspended > 30 days → purge_pending (marked for deletion)
-func (s *AuthStore) TransitionPaymentFailedAccounts(ctx context.Context) (suspended, purgePending int64, err error) {
-	tag, err := s.DB.Pool.Exec(ctx,
-		`UPDATE users SET account_status = 'suspended'
-		 WHERE account_status = 'payment_failed' AND payment_failed_at < now() - interval '30 days'`)
-	if err != nil {
-		return 0, 0, fmt.Errorf("transition to suspended: %w", err)
-	}
-	suspended = tag.RowsAffected()
-
-	tag, err = s.DB.Pool.Exec(ctx,
-		`UPDATE users SET account_status = 'purge_pending'
-		 WHERE account_status = 'suspended' AND payment_failed_at < now() - interval '60 days'`)
-	if err != nil {
-		return suspended, 0, fmt.Errorf("transition to purge_pending: %w", err)
-	}
-	purgePending = tag.RowsAffected()
-	return suspended, purgePending, nil
 }
 
 // BumpLastActivity records that the user did something authenticated
@@ -1372,6 +1379,15 @@ func (s *AuthStore) MarkLapsedToFree(ctx context.Context, cutoff time.Time) ([]L
 	return scanLifecycleRows(rows)
 }
 
+// userCreditScope limits a billing_credits join (alias bc, with users u
+// and tenants t) to the credits that belong to the user. On a shared
+// default-domain tenant (bmail.ag) the tenant's credits pool unrelated
+// customers' purchases, so only credits attributed to the user count
+// (billing_credits.user_id, migration 118). On a custom-domain tenant
+// the org pays at tenant level, so all of the tenant's credits count.
+const userCreditScope = `(bc.user_id = u.user_id
+       OR NOT EXISTS (SELECT 1 FROM default_domains d WHERE d.domain = t.domain))`
+
 // ExpiredCreditCandidate is one row in the expired-credit downgrade
 // candidate list shown in the admin panel. last_credit_until is the
 // MAX(valid_until) across the user's billing_credits — the moment the
@@ -1398,11 +1414,13 @@ func (s *AuthStore) ListExpiredCreditCandidates(ctx context.Context) ([]ExpiredC
 	rows, err := s.DB.Pool.Query(ctx, `
 SELECT u.user_id, u.tenant_id, u.address, u.tier, MAX(bc.valid_until)
 FROM users u
+JOIN tenants t ON t.tenant_id = u.tenant_id
 JOIN billing_credits bc ON bc.tenant_id = u.tenant_id
+  AND `+userCreditScope+`
 WHERE u.tier <> 'free'
   AND u.account_status = 'active'
   AND COALESCE(u.account_type, 'primary') = 'primary'
-  AND u.stripe_subscription_id IS NULL
+  AND COALESCE(u.stripe_subscription_id, '') = ''
   AND NOT EXISTS (
       SELECT 1 FROM apple_subscriptions s
       WHERE s.user_id = u.user_id AND s.status = 'active'
@@ -1438,12 +1456,14 @@ func (s *AuthStore) IsExpiredCreditCandidate(ctx context.Context, userID uuid.UU
 	row := s.DB.Pool.QueryRow(ctx, `
 SELECT u.user_id, u.tenant_id, u.address, u.tier, MAX(bc.valid_until)
 FROM users u
+JOIN tenants t ON t.tenant_id = u.tenant_id
 JOIN billing_credits bc ON bc.tenant_id = u.tenant_id
+  AND `+userCreditScope+`
 WHERE u.user_id = $1
   AND u.tier <> 'free'
   AND u.account_status = 'active'
   AND COALESCE(u.account_type, 'primary') = 'primary'
-  AND u.stripe_subscription_id IS NULL
+  AND COALESCE(u.stripe_subscription_id, '') = ''
   AND NOT EXISTS (
       SELECT 1 FROM apple_subscriptions s
       WHERE s.user_id = u.user_id AND s.status = 'active'
@@ -1594,7 +1614,7 @@ func (s *AuthStore) ResetStaleBounceCounters(ctx context.Context, cutoff time.Ti
 // suspended row is a no-op.
 func (s *AuthStore) FreezeForAbuse(ctx context.Context, userID uuid.UUID, reason string) error {
 	_, err := s.DB.Pool.Exec(ctx,
-		`UPDATE users SET account_status = 'suspended'
+		`UPDATE users SET account_status = 'suspended', payment_failed_at = NULL
 		 WHERE user_id = $1 AND account_status = 'active'`,
 		userID,
 	)

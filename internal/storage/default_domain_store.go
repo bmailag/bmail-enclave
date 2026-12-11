@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -78,6 +79,25 @@ func (s *DefaultDomainStore) IsDefaultDomain(ctx context.Context, domain string)
 		return false, fmt.Errorf("check default domain: %w", err)
 	}
 	return exists, nil
+}
+
+// IsSharedTenant reports whether the tenant is a shared first-party
+// tenant: its domain is a default domain (bmail.ag, naru.to, ...), so
+// unrelated consumer accounts share it and its billing credits pool
+// their separate purchases. Disabled default domains count too: their
+// existing users still share the tenant.
+func (s *DefaultDomainStore) IsSharedTenant(ctx context.Context, tenantID uuid.UUID) (bool, error) {
+	var shared bool
+	err := s.DB.Pool.QueryRow(ctx,
+		`SELECT EXISTS(SELECT 1 FROM tenants t
+		 JOIN default_domains d ON d.domain = t.domain
+		 WHERE t.tenant_id = $1)`,
+		tenantID,
+	).Scan(&shared)
+	if err != nil {
+		return false, fmt.Errorf("check shared tenant: %w", err)
+	}
+	return shared, nil
 }
 
 // Add adds a new default domain.

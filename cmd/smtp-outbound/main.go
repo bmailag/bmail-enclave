@@ -664,8 +664,8 @@ const maxAttempts = 3
 // tmpBlobsTerminal reports whether an outbound send outcome is TERMINAL — i.e. the
 // message will not be retried — and so the temporary plaintext-attachment blobs may
 // be reclaimed. Terminal states: delivered (sendErr == nil), permanently bounced, or
-// out of retries. `attempt` is om.Attempt for the attempt that just ran (0-based), so
-// the out-of-retries check mirrors the retry path's `om.Attempt++; om.Attempt >= maxAttempts`.
+// out of retries. `attempt` is the 0-based attempt that just ran, so the
+// out-of-retries check mirrors outboundRetryBackoff.
 // A retryable temporary failure returns false: the blobs must survive so the retry can
 // re-fetch them, otherwise the attachment is silently dropped on resend.
 func tmpBlobsTerminal(sendErr error, attempt int) bool {
@@ -680,9 +680,14 @@ func tmpBlobsTerminal(sendErr error, attempt int) bool {
 }
 
 // outboundHandler processes messages from the mail.outbound.> queue.
+// messageSender sends one composed message; *smtp.SMTPSender implements it.
+type messageSender interface {
+	SendMessage(ctx context.Context, from, to string, body []byte, tenantID uuid.UUID) error
+}
+
 type outboundHandler struct {
 	ctx              context.Context
-	sender           *smtp.SMTPSender
+	sender           messageSender
 	qc               *queue.QueueClient
 	attachmentStore  *storage.AttachmentStore
 	blobStore        *storage.BlobStore
@@ -692,14 +697,37 @@ type outboundHandler struct {
 	bounceEventStore *storage.BounceEventStore
 }
 
-func (h *outboundHandler) handle(msg []byte) error {
+// outboundRetryBackoff returns the wait before the next send after a
+// temporary failure on the given 0-based attempt, or exhausted=true when no
+// attempts are left: 30 s, 120 s, … capped at 5 minutes.
+func outboundRetryBackoff(attempt int) (backoff time.Duration, exhausted bool) {
+	next := attempt + 1
+	if next >= maxAttempts {
+		return 0, true
+	}
+	backoff = time.Duration(30*math.Pow(4, float64(next-1))) * time.Second
+	if backoff > 5*time.Minute {
+		backoff = 5 * time.Minute
+	}
+	return backoff, false
+}
+
+func (h *outboundHandler) handle(msg []byte, d queue.Delivery) error {
 	var om OutboundMessage
 	if err := json.Unmarshal(msg, &om); err != nil {
 		slog.Error("invalid outbound message", "error", err)
 		return nil // ack bad messages to avoid infinite loop
 	}
 
-	slog.Info("delivering message", "from", gateway.RedactEmail(om.SenderAddress), "to", gateway.RedactEmail(om.ToAddress), "attempt", om.Attempt+1, "encryption_type", om.EncryptionType)
+	// 0-based attempt. Retries are redeliveries of the same queue message
+	// (BMA-46); om.Attempt is non-zero only for retry messages published by
+	// older builds (mail.outbound.retry.N) that are still in the queue.
+	attempt := om.Attempt
+	if d.Attempt > 1 {
+		attempt += d.Attempt - 1
+	}
+
+	slog.Info("delivering message", "from", gateway.RedactEmail(om.SenderAddress), "to", gateway.RedactEmail(om.ToAddress), "attempt", attempt+1, "encryption_type", om.EncryptionType)
 
 	tenantID, err := uuid.Parse(om.TenantID)
 	if err != nil {
@@ -799,9 +827,15 @@ func (h *outboundHandler) handle(msg []byte) error {
 	}
 
 	sendErr := h.sender.SendMessage(h.ctx, om.SenderAddress, om.ToAddress, rfcBody, tenantID)
+	// A send cut off by our own shutdown says nothing about the recipient:
+	// never bounce it or drop its attachments; let the queue redeliver it.
+	if sendErr != nil && h.ctx.Err() != nil {
+		slog.Warn("send interrupted by shutdown, will retry", "from", gateway.RedactEmail(om.SenderAddress), "to", gateway.RedactEmail(om.ToAddress), "attempt", attempt+1)
+		return queue.RetryAfter(30*time.Second, sendErr)
+	}
 	// Reclaim the temporary attachment blobs only on a terminal outcome. A
 	// will-retry temporary failure keeps them so the retry can re-fetch.
-	if tmpBlobsTerminal(sendErr, om.Attempt) {
+	if tmpBlobsTerminal(sendErr, attempt) {
 		deleteTmpBlobs()
 	}
 	if sendErr == nil {
@@ -818,37 +852,17 @@ func (h *outboundHandler) handle(msg []byte) error {
 	}
 
 	// Temporary failure — retry with exponential backoff.
-	om.Attempt++
-	if om.Attempt >= maxAttempts {
+	backoff, exhausted := outboundRetryBackoff(attempt)
+	if exhausted {
 		slog.Error("max retries exceeded", "from", gateway.RedactEmail(om.SenderAddress), "to", gateway.RedactEmail(om.ToAddress), "error", sendErr)
 		h.insertBounce(om.SenderAddress, om.ToAddress, sendErr.Error(), om.RFCMessageID, false)
 		return nil
 	}
+	slog.Info("retrying delivery", "from", gateway.RedactEmail(om.SenderAddress), "to", gateway.RedactEmail(om.ToAddress), "backoff", backoff, "attempt", attempt+2, "max_attempts", maxAttempts, "error", sendErr)
 
-	// Exponential backoff: 30s, 120s, ... capped at 5 minutes.
-	backoff := time.Duration(30*math.Pow(4, float64(om.Attempt-1))) * time.Second
-	if backoff > 5*time.Minute {
-		backoff = 5 * time.Minute
-	}
-	slog.Info("retrying delivery", "from", gateway.RedactEmail(om.SenderAddress), "to", gateway.RedactEmail(om.ToAddress), "backoff", backoff, "attempt", om.Attempt+1, "max_attempts", maxAttempts, "error", sendErr)
-
-	retryData, _ := json.Marshal(om)
-	// Use context-aware timer so retries cancel on shutdown.
-	go func() {
-		timer := time.NewTimer(backoff)
-		defer timer.Stop()
-		select {
-		case <-h.ctx.Done():
-			slog.Warn("retry canceled due to shutdown", "from", gateway.RedactEmail(om.SenderAddress), "to", gateway.RedactEmail(om.ToAddress))
-			return
-		case <-timer.C:
-			if pubErr := h.qc.Publish(h.ctx, fmt.Sprintf("mail.outbound.retry.%d", om.Attempt), retryData); pubErr != nil {
-				slog.Error("failed to re-queue message", "error", pubErr)
-			}
-		}
-	}()
-
-	return nil
+	// The queue redelivers this same message after the backoff. Unlike the
+	// former in-memory timer, the retry survives a restart (BMA-46).
+	return queue.RetryAfter(backoff, sendErr)
 }
 
 func main() {
@@ -993,7 +1007,7 @@ func run() error {
 		authStore: authStore, mailStore: mailStore, folderStore: folderStore,
 		bounceEventStore: bounceEventStore,
 	}
-	err = qc.Subscribe("mail.outbound.>", handler.handle)
+	err = qc.SubscribeWithDelivery("mail.outbound.>", handler.handle)
 	if err != nil {
 		return fmt.Errorf("subscribe to mail.outbound: %v", err)
 	}

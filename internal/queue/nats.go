@@ -18,9 +18,12 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,16 +34,145 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
-// Stream definitions.
+// streamMaxAge is how long the mail streams keep a message, and so also the
+// oldest message a consumer accepts. Mail that waited in the queue while a
+// consumer was down (deploy, crash, database outage) is still delivered
+// within this window (BMA-46). Before, a 60 s age limit deleted it.
+const streamMaxAge = 7 * 24 * time.Hour
+
+// Stream definitions. MaxAge trims acked and stale messages; without it the
+// streams (limits retention) kept every message until the server's storage
+// cap, at which point all publishing fails (BMA-46).
+//
+// Every service applies this config on start (CreateOrUpdateStream), so all
+// of them must run a build with the same values, or an old binary resets it.
 var streamConfigs = []jetstream.StreamConfig{
 	{
 		Name:     "MAIL_INBOUND",
 		Subjects: []string{"mail.inbound.>"},
+		MaxAge:   streamMaxAge,
 	},
 	{
 		Name:     "MAIL_OUTBOUND",
 		Subjects: []string{"mail.outbound.>"},
+		MaxAge:   streamMaxAge,
 	},
+}
+
+// handledBucket is the JetStream key-value bucket that remembers which
+// messages each consumer has handled successfully, for as long as the
+// streams can still deliver them. A durable consumer that is recreated
+// replays the stream from the start; without these markers every message of
+// the last streamMaxAge would be handled (e.g. sent) again (BMA-47).
+const handledBucket = "MAIL_HANDLED"
+
+// Consumer redelivery settings (BMA-46).
+const (
+	// consumerAckWait must exceed the slowest handler (an outbound SMTP
+	// send can take 90 s), or JetStream redelivers a message that is still
+	// being handled and it may be sent twice.
+	consumerAckWait = 5 * time.Minute
+	// consumerMaxDeliver bounds retries of a message whose handler keeps
+	// failing: with handlerBackoff that is about 4 days.
+	consumerMaxDeliver = 100
+	handlerBackoffBase = 10 * time.Second
+	handlerBackoffMax  = time.Hour
+)
+
+// retryAfterError asks the consumer to redeliver the message after delay.
+type retryAfterError struct {
+	delay time.Duration
+	err   error
+}
+
+func (e *retryAfterError) Error() string {
+	return fmt.Sprintf("retry after %v: %v", e.delay, e.err)
+}
+
+func (e *retryAfterError) Unwrap() error { return e.err }
+
+// RetryAfter returns an error that makes the queue redeliver the message
+// after delay, instead of the default backoff. Handlers use it for retries
+// that must survive a restart (e.g. a greylisted SMTP send).
+func RetryAfter(delay time.Duration, err error) error {
+	return &retryAfterError{delay: delay, err: err}
+}
+
+// permanentError marks a handler failure that will never succeed.
+type permanentError struct{ err error }
+
+func (e *permanentError) Error() string { return "permanent: " + e.err.Error() }
+func (e *permanentError) Unwrap() error { return e.err }
+
+// Permanent returns an error that makes the queue drop the message at once
+// (logged), instead of retrying it, e.g. for a payload that cannot be parsed.
+func Permanent(err error) error { return &permanentError{err: err} }
+
+// RetryDelay reports the delay requested by a RetryAfter error.
+func RetryDelay(err error) (time.Duration, bool) {
+	var ra *retryAfterError
+	if errors.As(err, &ra) {
+		return ra.delay, true
+	}
+	return 0, false
+}
+
+// Delivery describes the current delivery of a queue message.
+type Delivery struct {
+	// Attempt is the 1-based delivery count of this message.
+	Attempt int
+}
+
+type action int
+
+const (
+	actionAck action = iota
+	actionNak
+	actionTerm
+)
+
+func (a action) String() string {
+	switch a {
+	case actionAck:
+		return "ack"
+	case actionNak:
+		return "nak"
+	default:
+		return "term"
+	}
+}
+
+// disposition decides what happens to a delivered message: ack on success,
+// term when it fails verification or this was the last allowed delivery,
+// otherwise nak with a delay (the handler's RetryAfter, or the backoff).
+func disposition(verifyErr, handlerErr error, numDelivered uint64) (action, time.Duration) {
+	if verifyErr != nil {
+		return actionTerm, 0
+	}
+	if handlerErr == nil {
+		return actionAck, 0
+	}
+	var perm *permanentError
+	if numDelivered >= consumerMaxDeliver || errors.As(handlerErr, &perm) {
+		return actionTerm, 0
+	}
+	var ra *retryAfterError
+	if errors.As(handlerErr, &ra) {
+		return actionNak, ra.delay
+	}
+	return actionNak, handlerBackoff(numDelivered)
+}
+
+// handlerBackoff is 10 s, 20 s, 40 s, … capped at one hour.
+func handlerBackoff(numDelivered uint64) time.Duration {
+	d := handlerBackoffBase
+	for i := uint64(1); i < numDelivered && d < handlerBackoffMax; i++ {
+		d *= 2
+	}
+	if d > handlerBackoffMax {
+		d = handlerBackoffMax
+	}
+	return d
 }
 
 // QueueClient wraps a NATS JetStream connection for mail queue operations.
@@ -157,16 +289,15 @@ const hmacTagSize = 32
 
 const timestampSize = 8
 
-// maxMessageAge is the maximum age of a message before it is rejected.
-// F-16: The 60-second window is acceptable because:
-//   - NATS JetStream provides exactly-once delivery via consumer deduplication,
-//     so replayed messages are at most reprocessed (idempotent handlers).
-//   - AEAD encryption prevents message modification within the window.
-//   - HMAC freshness check prevents acceptance of messages from outside the window.
-//   - Reducing below 60s risks false rejections due to clock skew in distributed
-//     deployments. NTP typically maintains <10ms accuracy, but container/VM
-//     clock drift can reach seconds during high load.
-const maxMessageAge = 60 * time.Second
+// maxMessageAge is the oldest message verifyMessage accepts. It equals the
+// stream retention: a message the stream still holds is legitimate mail
+// that waited for a consumer, and must be delivered (BMA-46). The earlier
+// 60 s limit deleted mail after any consumer outage longer than a minute.
+//
+// A message handled once is not handled again within the window: consumers
+// record handled messages in handledBucket and resume after their ack floor
+// when recreated (BMA-47).
+const maxMessageAge = streamMaxAge
 
 // signMessage encrypts data with XChaCha20-Poly1305, then prepends
 // HMAC-SHA256(key, timestamp || ciphertext) for freshness verification.
@@ -269,7 +400,14 @@ func (q *QueueClient) verifyMessage(signed []byte, subject string) ([]byte, erro
 }
 
 // Subscribe creates a durable consumer on the given subject and calls handler for each message.
+// A handler error makes the message redeliver with a backoff; see disposition.
 func (q *QueueClient) Subscribe(subject string, handler func(msg []byte) error) error {
+	return q.SubscribeWithDelivery(subject, func(msg []byte, _ Delivery) error { return handler(msg) })
+}
+
+// SubscribeWithDelivery is Subscribe for handlers that need to know which
+// delivery of the message this is (e.g. to count their own retries).
+func (q *QueueClient) SubscribeWithDelivery(subject string, handler func(msg []byte, d Delivery) error) error {
 	// Determine which stream this subject belongs to.
 	streamName := ""
 	for _, cfg := range streamConfigs {
@@ -328,33 +466,179 @@ func (q *QueueClient) Subscribe(subject string, handler func(msg []byte) error) 
 		}
 	}
 
-	cons, err := q.js.CreateOrUpdateConsumer(ctx, streamName, jetstream.ConsumerConfig{
+	handled := q.handledStore()
+
+	consumerCfg := jetstream.ConsumerConfig{
 		Durable:       consumerName,
 		FilterSubject: subject,
 		AckPolicy:     jetstream.AckExplicitPolicy,
-	})
+		AckWait:       consumerAckWait,
+		MaxDeliver:    consumerMaxDeliver,
+	}
+	// Remember how far an existing consumer has handled the stream. If the
+	// consumer is later deleted, recreate it after that point instead of
+	// replaying everything the stream still holds: messages handled before
+	// the handled-message markers existed would otherwise run again (BMA-47).
+	if existing, gerr := q.js.Consumer(ctx, streamName, consumerName); gerr == nil {
+		if info, ierr := existing.Info(ctx); ierr == nil {
+			handled.saveFloor(consumerName, info.AckFloor.Stream)
+		}
+	} else if errors.Is(gerr, jetstream.ErrConsumerNotFound) {
+		if floor, ok := handled.floor(consumerName); ok {
+			var lastSeq uint64
+			if st, serr := q.js.Stream(ctx, streamName); serr == nil {
+				if si, ierr := st.Info(ctx); ierr == nil {
+					lastSeq = si.State.LastSeq
+				}
+			}
+			// A floor beyond the stream's end means the stream was rebuilt
+			// (see the self-heal above): its messages are all new.
+			if floor > 0 && floor <= lastSeq {
+				consumerCfg.DeliverPolicy = jetstream.DeliverByStartSequencePolicy
+				consumerCfg.OptStartSeq = floor + 1
+				slog.Warn("recreating consumer after its last acked message",
+					"stream", streamName, "consumer", consumerName, "start_seq", floor+1)
+			}
+		}
+	}
+
+	cons, err := q.js.CreateOrUpdateConsumer(ctx, streamName, consumerCfg)
 	if err != nil {
 		return fmt.Errorf("create consumer for %s: %w", subject, err)
 	}
 
 	_, err = cons.Consume(func(msg jetstream.Msg) {
+		var numDelivered, streamSeq uint64 = 1, 0
+		if md, mdErr := msg.Metadata(); mdErr == nil {
+			numDelivered, streamSeq = md.NumDelivered, md.Sequence.Stream
+		}
+
 		data, verifyErr := q.verifyMessage(msg.Data(), msg.Subject())
-		if verifyErr != nil {
-			// Reject unauthenticated messages permanently.
+		var handlerErr error
+		if verifyErr == nil {
+			key := consumerName + "." + messageID(msg.Data())
+			if handled.seen(key) {
+				slog.Info("queue message already handled, skipping",
+					"subject", msg.Subject(), "stream_seq", streamSeq, "attempt", numDelivered)
+				_ = msg.Ack()
+				return
+			}
+			handlerErr = handler(data, Delivery{Attempt: int(numDelivered)})
+			if handlerErr == nil {
+				handled.mark(key)
+			}
+		}
+
+		act, delay := disposition(verifyErr, handlerErr, numDelivered)
+		switch act {
+		case actionAck:
+			_ = msg.Ack()
+		case actionNak:
+			slog.Warn("queue handler failed, will retry",
+				"subject", msg.Subject(), "stream_seq", streamSeq,
+				"attempt", numDelivered, "retry_in", delay, "error", handlerErr)
+			_ = msg.NakWithDelay(delay)
+		case actionTerm:
+			// Dropping a message loses mail: always leave a trace (BMA-46).
+			reason := verifyErr
+			if reason == nil {
+				reason = handlerErr
+			}
+			slog.Error("queue message dropped",
+				"subject", msg.Subject(), "stream_seq", streamSeq,
+				"attempt", numDelivered, "verify_failed", verifyErr != nil, "error", reason)
 			_ = msg.Term()
-			return
 		}
-		if err := handler(data); err != nil {
-			_ = msg.Nak()
-			return
-		}
-		_ = msg.Ack()
 	})
 	if err != nil {
 		return fmt.Errorf("consume %s: %w", subject, err)
 	}
 
 	return nil
+}
+
+// messageID identifies a verified message by its random AEAD nonce, which
+// the HMAC covers, so it cannot be changed without the queue key. Only call
+// it after verifyMessage succeeded.
+func messageID(signed []byte) string {
+	start := hmacTagSize + timestampSize
+	return hex.EncodeToString(signed[start : start+chacha20poly1305.NonceSizeX])
+}
+
+// handledStore records successfully handled messages (BMA-47). Every
+// failure is logged and treated as "not seen": a rare duplicate is better
+// than a lost mail.
+type handledStore struct{ kv jetstream.KeyValue }
+
+func (q *QueueClient) handledStore() *handledStore {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	kv, err := q.js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket:  handledBucket,
+		TTL:     streamMaxAge,
+		History: 1,
+		Storage: jetstream.FileStorage,
+	})
+	if err != nil {
+		slog.Warn("handled-message store unavailable; repeats will not be detected", "bucket", handledBucket, "error", err)
+		return &handledStore{}
+	}
+	return &handledStore{kv: kv}
+}
+
+func (h *handledStore) seen(key string) bool {
+	if h.kv == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := h.kv.Get(ctx, key)
+	if err == nil {
+		return true
+	}
+	if !errors.Is(err, jetstream.ErrKeyNotFound) {
+		slog.Warn("handled-message lookup failed, handling anyway", "key", key, "error", err)
+	}
+	return false
+}
+
+// floorKey holds a consumer's last known ack floor (stream sequence).
+func floorKey(consumer string) string { return consumer + ".floor" }
+
+func (h *handledStore) saveFloor(consumer string, seq uint64) {
+	if h.kv == nil || seq == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := h.kv.Put(ctx, floorKey(consumer), []byte(strconv.FormatUint(seq, 10))); err != nil {
+		slog.Warn("recording consumer ack floor failed", "consumer", consumer, "error", err)
+	}
+}
+
+func (h *handledStore) floor(consumer string) (uint64, bool) {
+	if h.kv == nil {
+		return 0, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	e, err := h.kv.Get(ctx, floorKey(consumer))
+	if err != nil {
+		return 0, false
+	}
+	seq, err := strconv.ParseUint(string(e.Value()), 10, 64)
+	return seq, err == nil
+}
+
+func (h *handledStore) mark(key string) {
+	if h.kv == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := h.kv.Put(ctx, key, []byte{1}); err != nil {
+		slog.Warn("recording handled message failed; a replay could repeat it", "key", key, "error", err)
+	}
 }
 
 // Drain initiates a graceful drain of the NATS connection, allowing inflight

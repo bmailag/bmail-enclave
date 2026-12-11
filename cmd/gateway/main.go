@@ -38,6 +38,7 @@ import (
 	"golang.org/x/crypto/acme/autocert"
 
 	"github.com/bmailag/bmail/internal/gateway"
+	"github.com/bmailag/bmail/internal/proxypolicy"
 	"github.com/bmailag/bmail/internal/security"
 	"github.com/bmailag/bmail/internal/tee"
 )
@@ -315,6 +316,10 @@ func run() error {
 		"/auth/entitlement-pubkey":    true,
 		"/auth/verify-backup-email":   true,
 		"/billing/webhook":            true,
+		// App Store Server Notifications: Apple sends no cookie or
+		// Authorization header. The backend verifies Apple's signed
+		// payload (JWS chain + App Store OIDs) before acting.
+		"/billing/apple/notify":       true,
 		"/affiliate/track":            true,
 		"/spec":                       true,
 		// Fake ID public endpoints — registration/login/recovery are
@@ -755,6 +760,12 @@ func hashIP(remoteAddr string, salt []byte) []byte {
 // ── Image/Resource Proxy ────────────────────────────────────────────────
 
 func newImageProxyHandler() http.Handler {
+	return newImageProxyHandlerWithPolicy(proxypolicy.BlockedIP)
+}
+
+// newImageProxyHandlerWithPolicy is newImageProxyHandler with the
+// upstream-address check passed in, so tests can reach a local upstream.
+func newImageProxyHandlerWithPolicy(blockedIP func(net.IP) bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Require a session cookie (user must be authenticated).
 		// The frontend uses indexed cookies (bmail_session_0, _1, …) for
@@ -804,7 +815,7 @@ func newImageProxyHandler() http.Handler {
 			}
 		}
 		for _, addr := range ips {
-			if addr.IP.IsLoopback() || addr.IP.IsPrivate() || addr.IP.IsLinkLocalUnicast() || addr.IP.IsLinkLocalMulticast() || addr.IP.IsUnspecified() {
+			if blockedIP(addr.IP) {
 				http.Error(w, `{"error":"blocked address"}`, http.StatusForbidden)
 				return
 			}
@@ -844,15 +855,31 @@ func newImageProxyHandler() http.Handler {
 		}
 		defer resp.Body.Close()
 
-		// Forward content type and cache headers.
-		if ct := resp.Header.Get("Content-Type"); ct != "" {
-			w.Header().Set("Content-Type", ct)
+		// Serve raster images only. Anything else (HTML, JavaScript, SVG,
+		// no Content-Type) would run on the bmail.ag origin: a page loaded
+		// through the proxy could include <script src="/app/proxy?url=...">,
+		// which the global CSP allows as 'self' (BMA-45).
+		// A missing or generic (octet-stream) type is decided from the
+		// first bytes; SVG and HTML never pass.
+		head, err := proxypolicy.ReadHead(resp.Body)
+		if err != nil {
+			http.Error(w, `{"error":"fetch failed"}`, http.StatusBadGateway)
+			return
 		}
+		n := len(head)
+		ct := proxypolicy.ServedImageType(resp.Header.Get("Content-Type"), head)
+		if ct == "" {
+			http.Error(w, `{"error":"unsupported content type"}`, http.StatusUnsupportedMediaType)
+			return
+		}
+		w.Header().Set("Content-Type", ct)
+		proxypolicy.SetImageResponseHeaders(w.Header())
 		w.Header().Set("Cache-Control", "public, max-age=86400")
 		w.WriteHeader(resp.StatusCode)
 
 		// Limit response size (10MB max).
-		io.Copy(w, io.LimitReader(resp.Body, 10<<20))
+		_, _ = w.Write(head)
+		io.Copy(w, io.LimitReader(resp.Body, 10<<20-int64(n)))
 	})
 }
 

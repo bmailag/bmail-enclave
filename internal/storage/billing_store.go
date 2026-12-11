@@ -77,6 +77,10 @@ func (s *BillingStore) AddCredit(ctx context.Context, credit *BillingCredit) err
 // /admin/users/{id}/comp-free to give a free user paid status for a
 // finite window without going through Stripe.
 //
+// The credit is attributed to the user (user_id, migration 118): on a
+// shared default domain a credit without one belongs to nobody, so the
+// comp would not count for the comped user.
+//
 // token_hash is set to a deterministic sha256("admin-comp:"+credit_id)
 // so the column's NOT NULL constraint stays satisfied without
 // inventing a real voucher token. comped_by_user_id + comp_reason
@@ -97,10 +101,10 @@ func (s *BillingStore) AddCompCredit(ctx context.Context, tenantID, userID, comp
 	_, err = tx.Exec(ctx,
 		`INSERT INTO billing_credits
 		   (credit_id, tenant_id, tier, mailbox_quota, valid_from, valid_until,
-		    token_hash, price_cents_each, comped_by_user_id, comp_reason)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, NULLIF($9, ''))`,
+		    token_hash, price_cents_each, comped_by_user_id, comp_reason, user_id)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, NULLIF($9, ''), $10)`,
 		creditID, tenantID, tier, mailboxQuota, now, validUntil,
-		tokenHash[:], compedBy, reason,
+		tokenHash[:], compedBy, reason, userID,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("insert comp credit: %w", err)
@@ -129,6 +133,7 @@ func (s *BillingStore) AddCompCredit(ctx context.Context, tenantID, userID, comp
 		TokenHash:      tokenHash[:],
 		PriceCentsEach: 0,
 		CreatedAt:      now,
+		UserID:         &userID,
 	}, nil
 }
 
@@ -144,6 +149,24 @@ func (s *BillingStore) GetActiveMailboxQuota(ctx context.Context, tenantID uuid.
 		return 0, fmt.Errorf("get active mailbox quota: %w", err)
 	}
 	return total, nil
+}
+
+// HasActiveUserCredit reports whether the user has an active billing
+// credit attributed to them (billing_credits.user_id, migration 118).
+// Unlike GetActiveMailboxQuota it ignores other users' credits on the
+// same tenant, which on a shared first-party tenant (bmail.ag) belong
+// to unrelated customers.
+func (s *BillingStore) HasActiveUserCredit(ctx context.Context, userID uuid.UUID) (bool, error) {
+	var ok bool
+	err := s.DB.Pool.QueryRow(ctx,
+		`SELECT EXISTS(SELECT 1 FROM billing_credits
+		 WHERE user_id = $1 AND valid_from <= now() AND valid_until > now())`,
+		userID,
+	).Scan(&ok)
+	if err != nil {
+		return false, fmt.Errorf("has active user credit: %w", err)
+	}
+	return ok, nil
 }
 
 // UpdateActiveMailboxQuota re-syncs the active PAID billing credit's
@@ -488,12 +511,14 @@ func (s *BillingStore) GetTenantStorageUsed(ctx context.Context, tenantID uuid.U
 }
 
 // AddCreditTx inserts a billing credit within an existing transaction.
+// credit.UserID attributes it to a user, as AddCredit does; nil keeps it
+// a tenant-level credit (custom-domain / org billing).
 func (s *BillingStore) AddCreditTx(ctx context.Context, tx pgx.Tx, credit *BillingCredit) error {
 	_, err := tx.Exec(ctx,
-		`INSERT INTO billing_credits (credit_id, tenant_id, tier, mailbox_quota, valid_from, valid_until, token_hash, price_cents_each)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		`INSERT INTO billing_credits (credit_id, tenant_id, tier, mailbox_quota, valid_from, valid_until, token_hash, price_cents_each, user_id)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
 		credit.CreditID, credit.TenantID, credit.Tier, credit.MailboxQuota,
-		credit.ValidFrom, credit.ValidUntil, credit.TokenHash, credit.PriceCentsEach,
+		credit.ValidFrom, credit.ValidUntil, credit.TokenHash, credit.PriceCentsEach, credit.UserID,
 	)
 	if err != nil {
 		return fmt.Errorf("add billing credit: %w", err)
