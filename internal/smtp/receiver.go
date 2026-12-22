@@ -3,6 +3,7 @@ package smtp
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -18,20 +19,43 @@ import (
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/bmailag/bmail/internal/crypto"
 	"github.com/bmailag/bmail/internal/gateway"
 	"github.com/bmailag/bmail/internal/reserved"
 	"github.com/bmailag/bmail/internal/storage"
 )
 
 // SMTP server configuration constants.
+//
+// maxMessageBytes is the SMTP SIZE limit, 37 MiB, so a 25 MB attachment
+// fits after base64. The queue message does not grow with it: the encrypted
+// parts of a large message go to blob storage and the queue carries
+// references (BMA-81). TestInboundPayloadFitsQueue checks a message of this
+// size in every known shape.
 const (
 	smtpReadWriteTimeout = 60 * time.Second
-	maxMessageBytes      = 37 * 1024 * 1024 // 37 MB — allows 25MB attachments after MIME base64 encoding (~33% overhead) + headers
+	maxMessageBytes      = 37 * 1024 * 1024 // see above (BMA-81)
 	maxRecipients        = 50
 	rcptLookupTimeout    = 5 * time.Second
-	dataProcessTimeout   = 30 * time.Second
 	rcptTimingPad        = 50 * time.Millisecond
 )
+
+// Time budgets for processing one DATA (vars so tests can shorten them).
+// Each delivery target gets dataProcessTimeout, plus dataBudgetPerMiB for
+// each MiB of the email, which covers storing a large email's parts in blob
+// storage (BMA-81); the whole DATA gets at most dataTotalTimeout, well under
+// the 10 minutes RFC 5321 gives a client to wait for the reply (BMA-93).
+var (
+	dataProcessTimeout = 30 * time.Second
+	dataBudgetPerMiB   = 2 * time.Second
+	dataTotalTimeout   = 5 * time.Minute
+)
+
+// targetBudget is the time one delivery target gets for an email of size
+// bytes.
+func targetBudget(size int) time.Duration {
+	return dataProcessTimeout + time.Duration(size>>20)*dataBudgetPerMiB
+}
 
 // SMTPReceiver is the SMTP server that receives inbound mail.
 type SMTPReceiver struct {
@@ -307,6 +331,17 @@ func (s *session) Rcpt(to string, opts *gosmtp.RcptOptions) error {
 						Message:      "only members may post to this group",
 					}
 				}
+				// A group whose public key cannot be used can never be delivered
+				// to; refuse it now, like a mailbox without a usable key (BMA-94).
+				if _, kerr := ecdh.X25519().NewPublicKey(g.PublicKeyX25519); kerr != nil {
+					padSMTPTiming(rcptStart)
+					slog.Warn("rcpt 550 group has no usable key", "to", gateway.RedactEmail(to))
+					return &gosmtp.SMTPError{
+						Code:         550,
+						EnhancedCode: gosmtp.EnhancedCode{5, 2, 1},
+						Message:      "the email account that you tried to reach is disabled and not accepting messages",
+					}
+				}
 				padSMTPTiming(rcptStart)
 				s.groupRecipients = append(s.groupRecipients, strings.ToLower(to))
 				return nil
@@ -363,6 +398,19 @@ func (s *session) Rcpt(to string, opts *gosmtp.RcptOptions) error {
 				EnhancedCode: gosmtp.EnhancedCode{5, 2, 1},
 				Message:      "the email account that you tried to reach is disabled and not accepting messages",
 			}
+		}
+	}
+
+	// A mailbox whose public key cannot be used can never be delivered to:
+	// accepting it here only fails in Data on every retry, and, since one
+	// failed recipient makes the whole delivery 451, delays the others too.
+	// Refuse it now, permanently, like the statuses above (BMA-94).
+	if _, kerr := ecdh.X25519().NewPublicKey(user.PublicKeyEncryption); kerr != nil && !s.hasUsableTarget(ctx, to) {
+		slog.Warn("rcpt 550 recipient has no usable key", "to", gateway.RedactEmail(to))
+		return &gosmtp.SMTPError{
+			Code:         550,
+			EnhancedCode: gosmtp.EnhancedCode{5, 2, 1},
+			Message:      "the email account that you tried to reach is disabled and not accepting messages",
 		}
 	}
 
@@ -431,19 +479,45 @@ func (s *session) senderIsGroupMember(ctx context.Context, groupID uuid.UUID) bo
 	return err == nil && m != nil
 }
 
+// hasUsableTarget reports whether an address that resolves to several
+// mailboxes (a distribution alias) has at least one with a usable public key.
+// ResolveRecipient returns only one target; Data delivers to all of them and
+// skips any without a usable key (BMA-94).
+func (s *session) hasUsableTarget(ctx context.Context, to string) bool {
+	targets, err := s.receiver.authStore.ResolveRecipientAddresses(ctx, to)
+	if err != nil || len(targets) < 2 {
+		return false
+	}
+	for _, addr := range targets {
+		u, uerr := s.receiver.authStore.GetUserByAddress(ctx, addr)
+		if uerr != nil {
+			continue
+		}
+		if _, kerr := ecdh.X25519().NewPublicKey(u.PublicKeyEncryption); kerr == nil {
+			return true
+		}
+	}
+	return false
+}
+
 // Data implements gosmtp.Session — handles the DATA command.
 func (s *session) Data(r io.Reader) error {
 	// Limit message size to prevent memory exhaustion from slow-read attacks.
 	lr := io.LimitReader(r, maxMessageBytes+1)
 	rawMessage, err := io.ReadAll(lr)
 	if err != nil {
+		// go-smtp sends an *SMTPError's own code only when it gets one
+		// unwrapped; anything else becomes "554 5.0.0 transaction failed".
+		// Its reader refuses data past MaxMessageBytes with ErrDataTooLarge
+		// (552 5.3.4), which must reach the sender as such (BMA-81).
+		var smtpErr *gosmtp.SMTPError
+		if errors.As(err, &smtpErr) {
+			return smtpErr
+		}
 		return fmt.Errorf("read message data: %w", err)
 	}
 	if int64(len(rawMessage)) > maxMessageBytes {
-		return &gosmtp.SMTPError{
-			Code:    552,
-			Message: "message exceeds maximum size",
-		}
+		return gosmtp.ErrDataTooLarge
 	}
 
 	if len(s.recipients) == 0 && len(s.roleRecipients) == 0 && len(s.groupRecipients) == 0 {
@@ -458,10 +532,26 @@ func (s *session) Data(r io.Reader) error {
 		clientIP = net.IPv4(127, 0, 0, 1)
 	}
 
+	// ProcessMessage and ProcessGroupMessage zero the raw message they are
+	// given when they finish, so each recipient gets its own copy. Passing
+	// the one buffer to every recipient gave every recipient after the first
+	// all-zero bytes, and the mail was lost for them (BMA-93). The original
+	// is zeroed when Data returns.
+	defer crypto.ZeroBytes(rawMessage)
+
 	// Process message for each recipient independently.
 	// Partial success: deliver what we can, failures bounce asynchronously.
-	ctx, cancel := context.WithTimeout(context.Background(), dataProcessTimeout)
+	// The whole DATA gets at most dataTotalTimeout; each delivery target
+	// below gets its own dataProcessTimeout within it, so a delivery to many
+	// recipients does not run out of time part-way (BMA-93).
+	ctx, cancel := context.WithTimeout(context.Background(), dataTotalTimeout)
 	defer cancel()
+	budget := targetBudget(len(rawMessage))
+	withTargetBudget := func(deliver func(context.Context) error) error {
+		tctx, tcancel := context.WithTimeout(ctx, budget)
+		defer tcancel()
+		return deliver(tctx)
+	}
 
 	// Role-message recipients first. Parsing errors here are logged
 	// but not fatal — we still try to insert the raw bytes so that no
@@ -486,7 +576,11 @@ func (s *session) Data(r io.Reader) error {
 		slog.Info("role_message captured", "to", rcpt, "from", gateway.RedactEmail(s.from), "size", len(rawMessage))
 	}
 
-	var succeeded, failed int
+	// unusable counts targets that can never receive (no usable key), and
+	// tooLarge targets whose queue message cannot fit even with its parts in
+	// blob storage: retrying cannot help, so they do not make the reply 451
+	// (BMA-79, BMA-81).
+	var succeeded, failed, unusable, tooLarge int
 	// Expand each accepted recipient to its delivery targets: a group address
 	// (ADR-010/011) fans out to all member mailboxes; an alias/exact resolves to
 	// one. Each target is delivered + encrypted individually. Dedup so a member
@@ -502,9 +596,19 @@ func (s *session) Data(r io.Reader) error {
 				continue
 			}
 			delivered[target] = true
-			if err := s.receiver.pipeline.ProcessMessage(ctx, s.from, target, rawMessage, clientIP, s.helo); err != nil {
+			err := withTargetBudget(func(tctx context.Context) error {
+				return s.receiver.pipeline.ProcessMessage(tctx, s.from, target, bytes.Clone(rawMessage), clientIP, s.helo)
+			})
+			if err != nil {
 				slog.Error("pipeline error", "from", gateway.RedactEmail(s.from), "to", gateway.RedactEmail(target), "error", err)
-				failed++
+				switch {
+				case errors.Is(err, errNoUsableKey):
+					unusable++
+				case errors.Is(err, errMessageTooLarge):
+					tooLarge++
+				default:
+					failed++
+				}
 			} else {
 				succeeded++
 			}
@@ -525,21 +629,62 @@ func (s *session) Data(r io.Reader) error {
 		// Pass the direct To/Cc recipients of this same delivery so members who
 		// already got a personal copy (or the sender themselves) aren't fanned a
 		// duplicate (Gmail-style ingestion dedup).
-		if err := s.receiver.pipeline.ProcessGroupMessage(ctx, s.from, g, rawMessage, clientIP, s.helo, s.recipients...); err != nil {
+		err := withTargetBudget(func(tctx context.Context) error {
+			return s.receiver.pipeline.ProcessGroupMessage(tctx, s.from, g, bytes.Clone(rawMessage), clientIP, s.helo, s.recipients...)
+		})
+		if err != nil {
 			slog.Error("group pipeline error", "from", gateway.RedactEmail(s.from), "group", rcpt, "error", err)
-			failed++
+			switch {
+			case errors.Is(err, errNoUsableKey):
+				unusable++
+			case errors.Is(err, errMessageTooLarge):
+				tooLarge++
+			default:
+				failed++
+			}
 		} else {
 			groupSucceeded++
 		}
 	}
 
-	// At least one recipient (mail, role, or group) must have succeeded for a
-	// 250 OK response. Otherwise the sender's MTA retries.
-	if succeeded == 0 && roleSucceeded == 0 && groupSucceeded == 0 {
+	// Any recipient (mail, role, or group) that failed means 451, so the
+	// sender's MTA retries, even when other recipients got the mail: a 250
+	// would lose it for the failed ones (BMA-79). On retry, mailboxes that
+	// already have the mail are deduped by Message-ID in the worker; a role
+	// address that succeeded stores its role message again.
+	if failed > 0 || roleFailed > 0 {
 		return &gosmtp.SMTPError{
 			Code:    451,
 			Message: "temporary processing error",
 		}
+	}
+	if succeeded == 0 && roleSucceeded == 0 && groupSucceeded == 0 {
+		// Nothing was delivered. If only unusable recipients failed, a retry
+		// cannot help: bounce now instead of after days of 451s.
+		if tooLarge > 0 {
+			return &gosmtp.SMTPError{
+				Code:         552,
+				EnhancedCode: gosmtp.EnhancedCode{5, 3, 4},
+				Message:      "message too big for system",
+			}
+		}
+		if unusable > 0 {
+			return &gosmtp.SMTPError{
+				Code:         550,
+				EnhancedCode: gosmtp.EnhancedCode{5, 2, 1},
+				Message:      "the email account that you tried to reach is disabled and not accepting messages",
+			}
+		}
+		return &gosmtp.SMTPError{
+			Code:    451,
+			Message: "temporary processing error",
+		}
+	}
+	if unusable > 0 {
+		slog.Warn("delivery skipped recipients without a usable key", "count", unusable)
+	}
+	if tooLarge > 0 {
+		slog.Warn("delivery skipped recipients whose queue message is too large", "count", tooLarge)
 	}
 
 	return nil

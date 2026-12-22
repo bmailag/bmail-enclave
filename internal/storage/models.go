@@ -36,6 +36,12 @@ type User struct {
 	RecoveryBlob               []byte     `db:"recovery_blob"`                // private key encrypted with mnemonic OPAQUE export key
 	PublicKeyKEM               []byte     `db:"public_key_kem"`               // ML-KEM-768 encapsulation key (1184 bytes), nil if not registered
 	EncryptedPrivateKeyKEM     []byte     `db:"encrypted_private_key_kem"`    // ML-KEM-768 decapsulation key seed encrypted under OPAQUE export key
+	// BMA-3 (migration 119): the original-case identifier an OPAQUE record
+	// was created under, for accounts that signed up with uppercase letters
+	// before the server lowercased addresses. NULL = the record is under
+	// Address. Loaded by GetUserByAddress / GetUserByID only.
+	OpaqueIdentifier         *string `db:"opaque_identifier"`          // password record (OpaqueRegistration)
+	OpaqueRecoveryIdentifier *string `db:"opaque_recovery_identifier"` // recovery record (OpaqueRecoveryRegistration)
 	// Fake ID columns. NULL for primary accounts; NOT NULL (enforced at app
 	// layer) for fakeid accounts. See migration 085_fakeid_columns.up.sql.
 	AccountType        string     `db:"account_type"`          // 'primary' or 'fakeid'

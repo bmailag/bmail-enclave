@@ -4,6 +4,7 @@ package ratelimit
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -131,6 +132,36 @@ func (rl *RedisRateLimiter) cleanStaleLocked(now time.Time) {
 			delete(rl.counters, k)
 		}
 	}
+}
+
+// Peek reports whether one more operation for key would be allowed within
+// limit and window, without counting it. Pair it with Allow to count only
+// operations that went through: Peek before the work, Allow after it.
+// Peek then Allow is not atomic, so concurrent callers can overshoot the
+// limit by up to their number.
+func (rl *RedisRateLimiter) Peek(key string, limit int, window time.Duration) bool {
+	fullKey := rl.prefix + key
+
+	if rl.redis != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), redisOpTimeout)
+		defer cancel()
+		n, err := rl.redis.Get(ctx, fullKey).Int64()
+		if err == nil {
+			return n < int64(limit)
+		}
+		if errors.Is(err, redis.Nil) {
+			return limit > 0
+		}
+		slog.Warn("ratelimit: redis unavailable, falling back to in-memory", "prefix", rl.prefix, "error", err)
+	}
+
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	b, ok := rl.counters[fullKey]
+	if !ok || rl.nowFunc().After(b.windowEnd) {
+		return limit > 0
+	}
+	return b.count < limit
 }
 
 // Count returns the current count for a key (for testing/monitoring).

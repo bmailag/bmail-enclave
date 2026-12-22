@@ -23,6 +23,8 @@
         {"name": "MINIO_ENDPOINT", "fromHost": true},
         {"name": "MINIO_ACCESS_KEY", "fromHost": true},
         {"name": "MINIO_SECRET_KEY", "fromHost": true},
+        {"name": "MINIO_USE_SSL", "fromHost": true},
+        {"name": "MINIO_BUCKET", "fromHost": true},
         {"name": "REDIS_ADDR", "fromHost": true},
         {"name": "SMTP_HOSTNAME", "fromHost": true},
         {"name": "SMTP_ADDR", "fromHost": true},

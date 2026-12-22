@@ -14,6 +14,7 @@ import (
 	"log"
 	"log/slog"
 	"math"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -30,6 +31,7 @@ import (
 	bmailcrypto "github.com/bmailag/bmail/internal/crypto"
 	"github.com/bmailag/bmail/internal/domain"
 	"github.com/bmailag/bmail/internal/gateway"
+	"github.com/bmailag/bmail/internal/mailqueue"
 	"github.com/bmailag/bmail/internal/peer"
 	"github.com/bmailag/bmail/internal/queue"
 	"github.com/bmailag/bmail/internal/smtp"
@@ -37,36 +39,10 @@ import (
 	"github.com/bmailag/bmail/internal/tee"
 )
 
-// plaintextAttachment holds decrypted attachment data for external delivery.
-type plaintextAttachment struct {
-	AttachmentID string `json:"attachment_id"`
-	Filename     string `json:"filename"`
-	ContentType  string `json:"content_type"`
-	Data         string `json:"data"` // base64
-}
-
-// OutboundMessage matches the outboundPayload struct in internal/mail/service.go.
-type OutboundMessage struct {
-	ToAddress            string                `json:"to_address"`
-	SenderAddress        string                `json:"sender_address"`
-	EncryptedBody        string                `json:"encrypted_body"`
-	EncryptedSubject     string                `json:"encrypted_subject"`
-	EncryptedMessageKey  string                `json:"encrypted_message_key"`
-	EphemeralPubkey      string                `json:"ephemeral_pubkey"`
-	TenantID             string                `json:"tenant_id"`
-	EncryptionType       string                `json:"encryption_type"`
-	RFCMessageID         string                `json:"rfc_message_id"`
-	SenderDisplayName    string                `json:"sender_display_name,omitempty"`
-	AttachmentIDs        []string              `json:"attachment_ids,omitempty"`
-	SenderUserID         string                `json:"sender_user_id,omitempty"`
-	SenderTier           string                `json:"sender_tier,omitempty"`           // free / mail / unlimited / business / enterprise
-	SenderAffiliateCode  string                `json:"sender_affiliate_code,omitempty"` // KLB affiliate code; appended as ?_a=<code> on the free-tier footer URL
-	PlaintextAttachments []plaintextAttachment `json:"plaintext_attachments,omitempty"`
-	CcAddresses          []string              `json:"cc_addresses,omitempty"`
-	InReplyTo            string                `json:"in_reply_to,omitempty"`
-	BodyFormat           string                `json:"body_format,omitempty"` // "html" (default) or "plain"
-	Attempt              int                   `json:"attempt"`
-}
+// OutboundMessage is the queue message this service delivers. It is defined
+// once, in mailqueue, for every producer (backend, smtp-inbound auto-replies)
+// and this consumer.
+type OutboundMessage = mailqueue.OutboundMessage
 
 // mimeAttachment holds fetched attachment data for MIME composition.
 type mimeAttachment struct {
@@ -412,6 +388,28 @@ func icsFriendlyBody(body string) (plain, htmlBody string) {
 	return pb.String(), hb.String()
 }
 
+// writeAddressHeader writes an address list header, folded after a comma
+// so that no line passes 78 characters where it can (RFC 5322 2.1.1).
+// A long To or Cc list on one line passed the 998-character limit, and
+// receiving servers refuse such mail. Addresses must already be
+// sanitized (no CR or LF).
+func writeAddressHeader(b *strings.Builder, name string, addrs []string) {
+	line := name + ":"
+	for i, a := range addrs {
+		item := a
+		if i < len(addrs)-1 {
+			item += ","
+		}
+		if i > 0 && len(line)+1+len(item) > 78 {
+			b.WriteString(line + "\r\n")
+			line = " " + item
+			continue
+		}
+		line += " " + item
+	}
+	b.WriteString(line + "\r\n")
+}
+
 func composeRFC5322(om *OutboundMessage, attachments []mimeAttachment) []byte {
 	// Use pre-generated Message-ID if available, otherwise generate one.
 	msgID := om.RFCMessageID
@@ -463,17 +461,36 @@ func composeRFC5322(om *OutboundMessage, attachments []mimeAttachment) []byte {
 		}
 	}
 
-	// Normalize contentEditable HTML quirks before sending.
-	// Chrome wraps empty lines as <div><br></div> — collapse to <br>.
-	body = normalizeEditorHTML(body)
+	// PGP (BMA-96): the client base64-encodes the armored message and the
+	// subject, as it does for plaintext. With body_format "mime" the
+	// armored message is a whole MIME entity (protected headers, text,
+	// HTML, attachments) and goes out as PGP/MIME; from clients that
+	// predate it, as inline PGP: the armored text as text/plain. Either way
+	// the body is never modified, or it would no longer decrypt.
+	isPGP := om.EncryptionType == "pgp"
+	if isPGP {
+		if decoded, err := base64Decode(subject); err == nil {
+			subject = decoded
+		}
+		if decoded, err := base64Decode(body); err == nil {
+			body = decoded
+		}
+		body = strings.ReplaceAll(body, "\x00", "")
+	}
 
-	// Extract inline data URI images from the HTML body, replacing them with cid: references.
 	var inlineImages []cidImage
-	body, inlineImages = extractInlineImages(body)
+	if !isPGP {
+		// Normalize contentEditable HTML quirks before sending.
+		// Chrome wraps empty lines as <div><br></div> — collapse to <br>.
+		body = normalizeEditorHTML(body)
+
+		// Extract inline data URI images from the HTML body, replacing them with cid: references.
+		body, inlineImages = extractInlineImages(body)
+	}
 
 	// Body format is determined by the sender. Default to HTML (compose editor output).
-	isCalendar := om.BodyFormat == "calendar"
-	isHTML := om.BodyFormat != "plain" && !isCalendar
+	isCalendar := !isPGP && om.BodyFormat == "calendar"
+	isHTML := !isPGP && om.BodyFormat != "plain" && !isCalendar
 
 	var b strings.Builder
 
@@ -482,7 +499,11 @@ func composeRFC5322(om *OutboundMessage, attachments []mimeAttachment) []byte {
 	// outbound server triggers SpamAssassin RCVD_NO_TLS_LAST.
 
 	// RFC 5322 headers — all values sanitized to prevent header injection.
-	if om.SenderDisplayName != "" {
+	if om.SenderDisplayName != "" && isPGP && !isASCII(om.SenderDisplayName) {
+		// RFC 2047 for a non-ASCII name (BMA-96; PGP mail only, the
+		// plaintext path is unchanged).
+		fmt.Fprintf(&b, "From: %s <%s>\r\n", encodeHeaderText(sanitizeHeaderValue(om.SenderDisplayName)), sanitizeHeaderValue(om.SenderAddress))
+	} else if om.SenderDisplayName != "" {
 		safeName := sanitizeHeaderValue(om.SenderDisplayName)
 		// RFC 5322 quoted-string: escape backslashes and double quotes.
 		safeName = strings.ReplaceAll(safeName, `\`, `\\`)
@@ -491,15 +512,31 @@ func composeRFC5322(om *OutboundMessage, attachments []mimeAttachment) []byte {
 	} else {
 		fmt.Fprintf(&b, "From: %s\r\n", sanitizeHeaderValue(om.SenderAddress))
 	}
-	fmt.Fprintf(&b, "To: %s\r\n", sanitizeHeaderValue(om.ToAddress))
+	// To shows the list the sender wrote, on every copy: one copy is sent
+	// per recipient, and the envelope recipient alone in To hid the other
+	// recipients and broke reply-all (BMA-40). Payloads without the list
+	// (queued before BMA-40) keep the envelope recipient.
+	toHeader := []string{sanitizeHeaderValue(om.ToAddress)}
+	if len(om.ToAddresses) > 0 {
+		toHeader = toHeader[:0]
+		for _, to := range om.ToAddresses {
+			toHeader = append(toHeader, sanitizeHeaderValue(to))
+		}
+	}
+	writeAddressHeader(&b, "To", toHeader)
 	if len(om.CcAddresses) > 0 {
 		var safeCc []string
 		for _, cc := range om.CcAddresses {
 			safeCc = append(safeCc, sanitizeHeaderValue(cc))
 		}
-		fmt.Fprintf(&b, "Cc: %s\r\n", strings.Join(safeCc, ", "))
+		writeAddressHeader(&b, "Cc", safeCc)
 	}
-	fmt.Fprintf(&b, "Subject: %s\r\n", sanitizeHeaderValue(subject))
+	subjectHeader := sanitizeHeaderValue(subject)
+	if isPGP {
+		// RFC 2047 when not plain ASCII (BMA-96; PGP mail only).
+		subjectHeader = encodeHeaderText(subjectHeader)
+	}
+	fmt.Fprintf(&b, "Subject: %s\r\n", subjectHeader)
 	fmt.Fprintf(&b, "Date: %s\r\n", date)
 	fmt.Fprintf(&b, "Message-Id: %s\r\n", msgID)
 	if om.InReplyTo != "" {
@@ -604,6 +641,11 @@ func composeRFC5322(om *OutboundMessage, attachments []mimeAttachment) []byte {
 	// the ICS body itself (REQUEST, REPLY, CANCEL, etc.). Gmail and other
 	// MUAs require the Content-Type method parameter to match the ICS METHOD
 	// for the message to be recognized as an RSVP/cancellation.
+	if om.IsPGPMIME() {
+		writePGPMIME(&b, body) // attachments are inside the encryption
+		goto sendMsg
+	}
+
 	if isCalendar {
 		method := extractICSMethod(body)
 		if method == "" {
@@ -659,6 +701,50 @@ sendMsg:
 	return []byte(b.String())
 }
 
+// writePGPMIME writes an armored PGP message as a PGP/MIME body (RFC 3156):
+// multipart/encrypted with a version part and the armored message as is.
+func writePGPMIME(w *strings.Builder, armored string) {
+	boundary := fmt.Sprintf("=_bmail_pgp_%d", time.Now().UnixNano())
+	fmt.Fprintf(w, "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\";\r\n\tboundary=\"%s\"\r\n", boundary)
+	fmt.Fprintf(w, "\r\n")
+	fmt.Fprintf(w, "This is an OpenPGP/MIME encrypted message (RFC 4880 and 3156)\r\n")
+	fmt.Fprintf(w, "--%s\r\n", boundary)
+	fmt.Fprintf(w, "Content-Type: application/pgp-encrypted\r\n")
+	fmt.Fprintf(w, "Content-Description: PGP/MIME version identification\r\n")
+	fmt.Fprintf(w, "\r\n")
+	fmt.Fprintf(w, "Version: 1\r\n")
+	fmt.Fprintf(w, "\r\n")
+	fmt.Fprintf(w, "--%s\r\n", boundary)
+	fmt.Fprintf(w, "Content-Type: application/octet-stream; name=\"encrypted.asc\"\r\n")
+	fmt.Fprintf(w, "Content-Description: OpenPGP encrypted message\r\n")
+	fmt.Fprintf(w, "Content-Disposition: inline; filename=\"encrypted.asc\"\r\n")
+	fmt.Fprintf(w, "\r\n")
+	armored = strings.ReplaceAll(strings.TrimSpace(armored), "\r\n", "\n")
+	fmt.Fprintf(w, "%s\r\n", strings.ReplaceAll(armored, "\n", "\r\n"))
+	fmt.Fprintf(w, "--%s--\r\n", boundary)
+}
+
+// encodeHeaderText RFC 2047-encodes header text that is not plain ASCII,
+// folding between the encoded words so no line passes the 998-character
+// limit of RFC 5322.
+func encodeHeaderText(s string) string {
+	e := mime.BEncoding.Encode("utf-8", s)
+	if e == s {
+		return s
+	}
+	return strings.ReplaceAll(e, "?= =?", "?=\r\n =?")
+}
+
+// isASCII reports whether s is printable ASCII.
+func isASCII(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
 const maxAttempts = 3
 
 // tmpBlobsTerminal reports whether an outbound send outcome is TERMINAL — i.e. the
@@ -669,14 +755,8 @@ const maxAttempts = 3
 // A retryable temporary failure returns false: the blobs must survive so the retry can
 // re-fetch them, otherwise the attachment is silently dropped on resend.
 func tmpBlobsTerminal(sendErr error, attempt int) bool {
-	if sendErr == nil {
-		return true
-	}
 	var permErr *smtp.ErrPermanent
-	if errors.As(sendErr, &permErr) {
-		return true
-	}
-	return attempt+1 >= maxAttempts
+	return mailqueue.TempPartsReleasable(sendErr, errors.As(sendErr, &permErr), attempt, maxAttempts)
 }
 
 // outboundHandler processes messages from the mail.outbound.> queue.
@@ -745,12 +825,24 @@ func (h *outboundHandler) handle(msg []byte, d queue.Delivery) error {
 	// the retry re-fetches a now-deleted blob — silently dropping the attachment
 	// while the email itself still goes out. See tmpBlobsTerminal below.
 	var tmpBlobKeys []string
-	if len(om.PlaintextAttachments) > 0 {
+	if om.IsPGPMIME() {
+		// PGP/MIME carries its attachments inside the encryption (BMA-96).
+		// One outside it would go out unencrypted, so none is fetched;
+		// stored ones are still deleted once the message is done.
+		for _, pa := range om.PlaintextAttachments {
+			if mailqueue.IsPartKey(pa.Data) {
+				tmpBlobKeys = append(tmpBlobKeys, pa.Data)
+			}
+		}
+		if len(om.PlaintextAttachments) > 0 {
+			slog.Warn("PGP/MIME message came with attachments outside the encryption; not sent", "count", len(om.PlaintextAttachments))
+		}
+	} else if len(om.PlaintextAttachments) > 0 {
 		for _, pa := range om.PlaintextAttachments {
 			// Data field is a MinIO blob reference (stored by gateway to avoid NATS size limits).
 			var data []byte
 			var fetchErr error
-			if h.blobStore != nil && strings.Contains(pa.Data, "/att/") {
+			if h.blobStore != nil && mailqueue.IsPartKey(pa.Data) {
 				// Blob reference — download from MinIO. Defer cleanup to after send.
 				data, fetchErr = h.blobStore.DownloadShared(h.ctx, pa.Data)
 				if fetchErr == nil {
@@ -819,10 +911,8 @@ func (h *outboundHandler) handle(msg []byte, d queue.Delivery) error {
 	slog.Info("composed RFC 5322 message", "total_bytes", len(rfcBody))
 
 	deleteTmpBlobs := func() {
-		for _, k := range tmpBlobKeys {
-			if h.blobStore != nil {
-				_ = h.blobStore.Delete(h.ctx, k)
-			}
+		if h.blobStore != nil {
+			mailqueue.DeleteParts(h.ctx, h.blobStore, tmpBlobKeys)
 		}
 	}
 
@@ -1007,7 +1097,7 @@ func run() error {
 		authStore: authStore, mailStore: mailStore, folderStore: folderStore,
 		bounceEventStore: bounceEventStore,
 	}
-	err = qc.SubscribeWithDelivery("mail.outbound.>", handler.handle)
+	err = qc.SubscribeWithDelivery(mailqueue.OutboundSubjects, handler.handle)
 	if err != nil {
 		return fmt.Errorf("subscribe to mail.outbound: %v", err)
 	}
@@ -1239,26 +1329,23 @@ func (h *outboundHandler) insertBounce(originalFrom, originalTo, reason, origina
 	rfcMsgID := fmt.Sprintf("<%s@%s>", uuid.New().String(), msgDomain)
 
 	// Publish as an inbound message — the worker stores it in the sender's inbox.
-	inbound := map[string]any{
-		"from":                  "noreply@" + msgDomain,
-		"to":                    originalFrom,
-		"tenant_id":             user.TenantID.String(),
-		"user_id":               user.UserID.String(),
-		"ephemeral_pubkey":      encrypted.EphemeralPubkey,
-		"encrypted_message_key": encrypted.EncryptedMessageKey,
-		"encrypted_body":        encrypted.EncryptedBody,
-		"encrypted_subject":     encrypted.EncryptedSubject,
-		"encryption_type":       "received",
-		"folder_assignment":     "inbox",
-		"message_id_header":     rfcMsgID,
-		"in_reply_to":           originalMessageID,
-		"spf_result":            "pass",
-		"dkim_result":           "pass",
-		"dmarc_result":          "pass",
+	inbound := mailqueue.InboundMessage{
+		TenantID:            user.TenantID.String(),
+		UserID:              user.UserID.String(),
+		EphemeralPubkey:     encrypted.EphemeralPubkey,
+		EncryptedMessageKey: encrypted.EncryptedMessageKey,
+		EncryptedBody:       encrypted.EncryptedBody,
+		EncryptedSubject:    encrypted.EncryptedSubject,
+		EncryptionType:      "received",
+		FolderAssignment:    "inbox",
+		ReceivedAt:          time.Now().UTC(),
+		MessageID:           rfcMsgID,
+		InReplyTo:           originalMessageID,
+		SPFResult:           "pass",
+		DKIMResult:          "pass",
+		DMARCResult:         "pass",
 	}
-	payload, _ := json.Marshal(inbound)
-	natsSubject := fmt.Sprintf("mail.inbound.%s", user.TenantID)
-	if err := h.qc.Publish(h.ctx, natsSubject, payload); err != nil {
+	if err := mailqueue.PublishInbound(h.ctx, h.qc, &inbound); err != nil {
 		slog.Error("bounce: failed to publish via NATS", "user_id", user.UserID, "error", err)
 		return
 	}

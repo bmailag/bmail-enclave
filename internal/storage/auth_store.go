@@ -341,7 +341,8 @@ func (s *AuthStore) GetUserByAddress(ctx context.Context, address string) (*User
 			public_key_kem, encrypted_private_key_kem,
 			COALESCE(account_type, 'primary'), dormancy_window_days, valid_until, max_valid_until,
 			COALESCE(has_fakeid, FALSE), fakeid_minted_at,
-			COALESCE(last_activity_at, created_at)
+			COALESCE(last_activity_at, created_at),
+			opaque_identifier, opaque_recovery_identifier
 		 FROM users WHERE address = $1`, address,
 	).Scan(
 		&u.UserID, &u.TenantID, &u.Address,
@@ -357,6 +358,7 @@ func (s *AuthStore) GetUserByAddress(ctx context.Context, address string) (*User
 		&u.AccountType, &u.DormancyWindowDays, &u.ValidUntil, &u.MaxValidUntil,
 		&u.HasFakeID, &u.FakeIDMintedAt,
 		&u.LastActivityAt,
+		&u.OpaqueIdentifier, &u.OpaqueRecoveryIdentifier,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("user not found: %s", address)
@@ -384,7 +386,8 @@ func (s *AuthStore) GetUserByID(ctx context.Context, userID uuid.UUID) (*User, e
 			public_key_kem, encrypted_private_key_kem,
 			COALESCE(account_type, 'primary'), dormancy_window_days, valid_until, max_valid_until,
 			COALESCE(has_fakeid, FALSE), fakeid_minted_at,
-			COALESCE(last_activity_at, created_at)
+			COALESCE(last_activity_at, created_at),
+			opaque_identifier, opaque_recovery_identifier
 		 FROM users WHERE user_id = $1`, userID,
 	).Scan(
 		&u.UserID, &u.TenantID, &u.Address,
@@ -400,6 +403,7 @@ func (s *AuthStore) GetUserByID(ctx context.Context, userID uuid.UUID) (*User, e
 		&u.AccountType, &u.DormancyWindowDays, &u.ValidUntil, &u.MaxValidUntil,
 		&u.HasFakeID, &u.FakeIDMintedAt,
 		&u.LastActivityAt,
+		&u.OpaqueIdentifier, &u.OpaqueRecoveryIdentifier,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("%w: %s", ErrUserNotFound, userID)
@@ -642,10 +646,13 @@ func jitterSeconds(max int) int64 {
 }
 
 // UpdateUserKeys updates a user's encrypted keys and OPAQUE registration record.
+// opaqueReg must be a record the server just created under the user's
+// lowercase address, so the same statement clears opaque_identifier (BMA-3):
+// the record no longer needs the original-case identifier.
 func (s *AuthStore) UpdateUserKeys(ctx context.Context, userID uuid.UUID, encryptedPrivKey, encryptedRecoveryKey, opaqueReg []byte) error {
 	tag, err := s.DB.Pool.Exec(ctx,
 		`UPDATE users SET encrypted_private_key = $2, encrypted_recovery_key = $3, opaque_registration = $4,
-			recovery_version = 2
+			recovery_version = 2, opaque_identifier = NULL
 		 WHERE user_id = $1`,
 		userID, encryptedPrivKey, encryptedRecoveryKey, opaqueReg,
 	)
@@ -679,9 +686,13 @@ func (s *AuthStore) UpdateEncryptedRecoveryKey(ctx context.Context, userID uuid.
 }
 
 // UpdateRecoveryOPAQUE updates the OPAQUE-based recovery data for a user.
+// opaqueRecoveryReg must be a record the server just created under the
+// user's lowercase address, so the same statement clears
+// opaque_recovery_identifier (BMA-3).
 func (s *AuthStore) UpdateRecoveryOPAQUE(ctx context.Context, userID uuid.UUID, opaqueRecoveryReg, recoveryBlob []byte) error {
 	tag, err := s.DB.Pool.Exec(ctx,
-		`UPDATE users SET opaque_recovery_registration = $2, recovery_blob = $3 WHERE user_id = $1`,
+		`UPDATE users SET opaque_recovery_registration = $2, recovery_blob = $3, opaque_recovery_identifier = NULL
+		 WHERE user_id = $1`,
 		userID, opaqueRecoveryReg, recoveryBlob,
 	)
 	if err != nil {

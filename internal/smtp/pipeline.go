@@ -9,11 +9,13 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	// Blank import registers charset handlers (iso-8859-1, GB2312, EUC-KR,
@@ -30,6 +32,7 @@ import (
 
 	"github.com/bmailag/bmail/internal/crypto"
 	"github.com/bmailag/bmail/internal/mailparse"
+	"github.com/bmailag/bmail/internal/mailqueue"
 	"github.com/bmailag/bmail/internal/queue"
 	"github.com/bmailag/bmail/internal/spam"
 	"github.com/bmailag/bmail/internal/storage"
@@ -50,19 +53,30 @@ type Pipeline struct {
 	ruleStore      *storage.RuleStore
 	mailStore      *storage.MailStore
 	groupStore     *storage.GroupStore // optional: E2E private group delivery (ADR-012)
+	partsMu        sync.RWMutex        // guards parts, which smtp-inbound may set after startup
+	parts          mailqueue.PartStore // optional: blob storage for the parts of large messages (BMA-81)
 	folderStore    *storage.FolderStore
 	labelStore     *storage.LabelStore
 	autoReplyStore *storage.AutoReplyStore
 	autoReplyDedup *storage.AutoReplyDedupStore
 	calendarStore  *storage.CalendarStore // optional: processes inbound ICS REPLY/CANCEL
 	redis          *redis.Client          // optional: publishes calendar SSE notifications
-	queue          *queue.QueueClient
+	queue          publisher
 	signingKey     ed25519.PrivateKey // for receipt signing
 	signingPub     ed25519.PublicKey  // included in receipts for verification
 	enclaveID      string             // enclave measurement (MRENCLAVE or sim marker)
 	spamFilter     *spam.SpamFilter   // optional spam filter
 	tlsActive      bool               // whether inbound TLS is configured
 }
+
+// errNoUsableKey marks a delivery that can never succeed: the mailbox or
+// group has no usable public key. Retrying cannot help, so Data does not
+// answer 451 for it (BMA-79).
+var errNoUsableKey = errors.New("no usable public key")
+
+// publisher is the one queue method the pipeline uses. *queue.QueueClient
+// implements it; tests swap in a fake to see what is queued per recipient.
+type publisher = mailqueue.Publisher
 
 // NewPipeline creates a new inbound mail pipeline. Only authStore +
 // queue are required for basic operation. The post-receive stores can
@@ -136,6 +150,55 @@ func (p *Pipeline) SetRedis(rdb *redis.Client) {
 	p.redis = rdb
 }
 
+// SetPartStore gives the pipeline blob storage for the parts of large
+// messages (BMA-81). Without it every message travels inline in the queue,
+// and one too large for the queue fails with 451.
+//
+// It may be called while messages are being processed.
+func (p *Pipeline) SetPartStore(ps mailqueue.PartStore) {
+	p.partsMu.Lock()
+	defer p.partsMu.Unlock()
+	p.parts = ps
+}
+
+func (p *Pipeline) partStore() mailqueue.PartStore {
+	p.partsMu.RLock()
+	defer p.partsMu.RUnlock()
+	return p.parts
+}
+
+// errMessageTooLarge marks an email whose queue message is too large even
+// with its large parts in blob storage, e.g. a crafted one with huge headers,
+// or one with a MIME part over maxPartBytes. Retrying cannot help, so Data
+// refuses it with 552 instead of 451.
+var errMessageTooLarge = errors.New("message too large for the queue")
+
+// tooLarge reports whether a publish error means the message can never fit.
+// Without blob storage (ps nil) it might fit once storage is back, so it is
+// not.
+func tooLarge(ps mailqueue.PartStore, err error) bool {
+	return ps != nil && errors.Is(err, mailqueue.ErrTooLarge)
+}
+
+// queueInbound moves the large parts of msg to blob storage and publishes
+// it. If the publish fails, the parts it stored are deleted; what cannot be
+// deleted, the worker's sweeper removes after TempPartMaxAge.
+func (p *Pipeline) queueInbound(ctx context.Context, msg *InboundMessage) error {
+	ps := p.partStore()
+	keys, err := mailqueue.SpillInbound(ctx, ps, msg)
+	if err != nil {
+		return fmt.Errorf("store large parts: %w", err)
+	}
+	if err := mailqueue.PublishInbound(ctx, p.queue, msg); err != nil {
+		mailqueue.DeleteParts(ctx, ps, keys)
+		if tooLarge(ps, err) {
+			return fmt.Errorf("%w: %w", errMessageTooLarge, err)
+		}
+		return fmt.Errorf("publish to queue: %w", err)
+	}
+	return nil
+}
+
 // InboundAttachment is an attachment extracted from an inbound email.
 type InboundAttachment struct {
 	Filename    string `json:"filename"`
@@ -144,73 +207,14 @@ type InboundAttachment struct {
 	Data        []byte `json:"data"`                 // raw attachment bytes
 }
 
-// EncryptedInboundAttachment holds an attachment that has been E2E encrypted
-// in the SMTP enclave. The blob data (EncryptedData) is encrypted with the
-// recipient's public key, and the metadata (filename, content_type) is
-// encrypted as the "subject" field of the EncryptedMessage.
-type EncryptedInboundAttachment struct {
-	EphemeralPubkey     []byte `json:"ephemeral_pubkey"`
-	EncryptedKey        []byte `json:"encrypted_key"`
-	EncryptedData       []byte `json:"encrypted_data"`
-	EncryptedMetadata   []byte `json:"encrypted_metadata"` // encrypted JSON: {"filename":"x","content_type":"y"}
-	SizeBytes           int64  `json:"size_bytes"`
-}
+// EncryptedInboundAttachment is an attachment encrypted in the enclave, as
+// it goes on the queue.
+type EncryptedInboundAttachment = mailqueue.EncryptedAttachment
 
-// InboundMessage is the JSON payload published to NATS for inbound mail.
-//
-// There are no per-field encrypted address envelopes on the wire. The
-// full RFC 5322 header set is encrypted inline with the body via
-// EncryptMessageWithHeaders → EncryptedHeaders, and the worker just
-// stores the blob. The blind index is here so the in-enclave
-// block-check / auto-add can be derived without re-running encryption.
-type InboundMessage struct {
-	SenderBlindIndex string `json:"sender_blind_index,omitempty"`
-	EncryptedHeaders []byte `json:"encrypted_headers,omitempty"`
-
-	// Decisions made by the pipeline's in-enclave post-receive logic.
-	// The worker applies these on insert — they're already authoritative
-	// because they were computed against the cleartext sender inside SGX.
-	RuleMoveFolderID    string   `json:"rule_move_folder_id,omitempty"` // UUID of target folder, "" = no rule
-	RuleLabelIDs        []string `json:"rule_label_ids,omitempty"`      // UUIDs of labels to add
-	RuleMarkRead        bool     `json:"rule_mark_read,omitempty"`
-	RuleMarkStarred     bool     `json:"rule_mark_starred,omitempty"`
-	// RuleDelete is intentionally NOT a field — the pipeline drops the
-	// message before publishing if a rule action says delete.
-
-	TenantID            string               `json:"tenant_id"`
-	UserID              string               `json:"user_id"`
-	// Group delivery (ADR-012): when GroupID is set, this message was encrypted
-	// to the group's shared key and is being fanned out to a member's mailbox.
-	// GroupKeyEpoch is the group's key_epoch (stored in messages.key_epoch).
-	GroupID             string               `json:"group_id,omitempty"`
-	GroupKeyEpoch       int                  `json:"group_key_epoch,omitempty"`
-	EphemeralPubkey     []byte               `json:"ephemeral_pubkey"`
-	EncryptedMessageKey []byte               `json:"encrypted_message_key"`
-	EncryptedBody       []byte               `json:"encrypted_body"`
-	EncryptedSubject    []byte               `json:"encrypted_subject"`
-	SPFResult           string               `json:"spf_result"`
-	DKIMResult          string               `json:"dkim_result"`
-	DMARCResult         string               `json:"dmarc_result"`
-	Receipt             []byte               `json:"receipt"`
-	FolderAssignment    string               `json:"folder_assignment"` // "inbox" or "junk"
-	ReceivedAt          time.Time            `json:"received_at"`
-	InReplyTo           string               `json:"in_reply_to,omitempty"`
-	References          string               `json:"references,omitempty"`
-	MessageID           string               `json:"message_id_header,omitempty"`
-	EncryptionType      string               `json:"encryption_type"` // "received", "pgp", "smime"
-	PlaintextSubject    string               `json:"plaintext_subject,omitempty"` // for non-E2E messages (list view)
-	AutocryptAddr       string               `json:"autocrypt_addr,omitempty"`
-	AutocryptKeyData    string               `json:"autocrypt_key_data,omitempty"` // base64
-	AutocryptPrefer          string                        `json:"autocrypt_prefer,omitempty"`
-	Attachments              []InboundAttachment           `json:"attachments,omitempty"`
-	EncryptedAttachments     []EncryptedInboundAttachment  `json:"encrypted_attachments,omitempty"`
-	// Encrypted original raw RFC 5322 message (for View Source).
-	EncryptedRawBody         []byte `json:"encrypted_raw_body,omitempty"`
-	EncryptedRawKey          []byte `json:"encrypted_raw_key,omitempty"`
-	RawEphemeralPubkey       []byte `json:"raw_ephemeral_pubkey,omitempty"`
-	RawBlobFormat            string `json:"raw_blob_format,omitempty"`
-	EncryptedRawMeta         []byte `json:"encrypted_raw_meta,omitempty"`
-}
+// InboundMessage is the queue message for received mail. The definition is
+// shared with its other producer (smtp-outbound bounces) and its consumer
+// (the worker) in mailqueue.
+type InboundMessage = mailqueue.InboundMessage
 
 // runSecurityChecks performs SPF, DKIM, and DMARC verification on an inbound
 // message. Errors in individual checks produce safe default values rather than
@@ -368,7 +372,7 @@ func (p *Pipeline) ProcessMessage(ctx context.Context, from string, to string, r
 
 	recipientPub, err := ecdh.X25519().NewPublicKey(user.PublicKeyEncryption)
 	if err != nil {
-		return fmt.Errorf("parse recipient public key: %w", err)
+		return fmt.Errorf("parse recipient public key: %w: %w", errNoUsableKey, err)
 	}
 
 	// Parse ML-KEM-768 encapsulation key for hybrid encryption (PQ resistance).
@@ -381,74 +385,15 @@ func (p *Pipeline) ProcessMessage(ctx context.Context, from string, to string, r
 		}
 	}
 
-	// Parse MIME structure for metadata (byte offsets, headers, content types).
-	// This enables the client to extract body/attachments directly from the raw blob.
-	rawMeta := buildRawMeta(rawMessage)
-
-	// Encrypt the full original raw RFC 5322 message for "View Source" and range access.
-	// Must happen before rawMessage is zeroed by the deferred cleanup.
-	// Uses chunked encryption for range-based decryption of large messages.
-	encryptedRaw, err := crypto.EncryptRawMessageWithMetaHybrid(recipientPub, kemEK, rawMessage, rawMeta, crypto.DefaultChunkSize)
+	// 5. Encrypt the raw message, the body + subject + headers, and every
+	// attachment to the recipient's key. Kept in one helper so a test can
+	// measure the queue payload this produces (BMA-81).
+	content, err := encryptInboundContent(recipientPub, kemEK, rawMessage, parsed, isPGP || isSMIME)
 	if err != nil {
-		return fmt.Errorf("encrypt raw message: %w", err)
+		return err
 	}
-	rawBlobFormat := crypto.RawBlobFormatChunked(crypto.DefaultChunkSize)
-
-	// For PGP/S/MIME, encrypt the raw message (preserving original ciphertext);
-	// for plaintext, encrypt the parsed body.
-	var messageBody []byte
-	if isPGP || isSMIME {
-		messageBody = rawMessage
-	} else {
-		messageBody = body
-	}
-
-	// Build the headers JSON from the parsed RFC 5322 headers and pass
-	// it into the encryption call so it shares the body's message key.
-	// Display names ("Alice <alice@example.com>") are preserved
-	// verbatim. The client decrypts headers + subject + body from one
-	// envelope.
-	headersJSON, hdrErr := storage.MarshalMessageHeaders(parsed.Headers)
-	if hdrErr != nil {
-		return fmt.Errorf("marshal headers: %w", hdrErr)
-	}
-	encrypted, err := crypto.EncryptMessageWithHeadersHybrid(recipientPub, kemEK, []byte(subject), messageBody, headersJSON)
-	if err != nil {
-		return fmt.Errorf("encrypt message: %w", err)
-	}
-
-	// 5b. Encrypt inbound attachments with recipient's public key.
-	// If any attachment fails to encrypt, the entire message is rejected —
-	// nothing is ever stored unencrypted.
-	//
-	// Memory optimization: process one attachment at a time using index-based
-	// access so we can nil the original Data slice after encryption. This lets
-	// GC reclaim each (potentially 25 MB) attachment before the next one is
-	// encrypted, keeping peak heap usage bounded to ~1 attachment at a time
-	// instead of accumulating all of them. Critical for the 512 MB SGX heap.
-	var encryptedAtts []EncryptedInboundAttachment
-	for i := range parsed.Attachments {
-		att := &parsed.Attachments[i]
-		metadataJSON := fmt.Sprintf(`{"filename":%q,"content_type":%q,"content_id":%q}`, att.Filename, att.ContentType, att.ContentID)
-		sizeBytes := int64(len(att.Data))
-		encAtt, encErr := crypto.EncryptMessageHybrid(recipientPub, kemEK, []byte(metadataJSON), att.Data)
-		if encErr != nil {
-			return fmt.Errorf("encrypt attachment %q: %w", att.Filename, encErr)
-		}
-		// Zero and release plaintext attachment data immediately after
-		// encryption so GC can reclaim the memory before encrypting the
-		// next attachment. Using index-based access (not range copy) so
-		// the nil propagates back to the original slice element.
-		crypto.ZeroBytes(att.Data)
-		att.Data = nil
-		encryptedAtts = append(encryptedAtts, EncryptedInboundAttachment{
-			EphemeralPubkey:   encAtt.EphemeralPubkey,
-			EncryptedKey:      encAtt.EncryptedMessageKey,
-			EncryptedData:     encAtt.EncryptedBody,
-			EncryptedMetadata: encAtt.EncryptedSubject,
-			SizeBytes:         sizeBytes,
-		})
-	}
+	encrypted, encryptedRaw, rawBlobFormat, encryptedAtts := content.encrypted, content.raw, content.rawBlobFormat, content.attachments
+	content = nil
 
 	// 6. The per-field encrypted address columns are gone from the
 	// wire — `encrypted` already carries the headers blob. We still
@@ -525,37 +470,130 @@ func (p *Pipeline) ProcessMessage(ctx context.Context, from string, to string, r
 		RawBlobFormat:           rawBlobFormat,
 		EncryptedRawMeta:        encryptedRaw.EncryptedMeta,
 	}
-
-	data, err := json.Marshal(msg)
-	if err != nil {
-		return fmt.Errorf("marshal inbound message: %w", err)
-	}
-
-	// Release encrypted attachment blobs and the encrypted raw body now
-	// that they've been serialised into `data`. This can free tens of MB
-	// before the NATS publish (which may block on back-pressure).
-	for i := range encryptedAtts {
-		encryptedAtts[i].EncryptedData = nil
-		encryptedAtts[i].EncryptedKey = nil
-		encryptedAtts[i].EncryptedMetadata = nil
-	}
-	encryptedAtts = nil
-	msg.EncryptedAttachments = nil
-	msg.EncryptedRawBody = nil
-	encrypted = nil
-	encryptedRaw = nil
-
-	natsSubject := fmt.Sprintf("mail.inbound.%s", user.TenantID.String())
-	if err := p.queue.Publish(ctx, natsSubject, data); err != nil {
-		// Surface the marshalled payload size so over-cap NATS publish
-		// failures are immediately diagnosable from logs (without it
-		// the only signal is "maximum payload exceeded" with no idea
-		// what tipped over).
-		return fmt.Errorf("publish to queue (payload=%d bytes): %w", len(data), err)
+	if err := p.queueInbound(ctx, &msg); err != nil {
+		return err
 	}
 
 	slog.Info("message processed", "folder", folderAssignment, "spf", spfResult, "dkim", dkimResult, "dmarc", dmarcResult, "spam_score", spamScore, "encryption", encryptionType)
 	return nil
+}
+
+// inboundContent is what ProcessMessage encrypts for one recipient and puts
+// on the queue.
+type inboundContent struct {
+	encrypted     *crypto.EncryptedMessage
+	raw           *crypto.EncryptedRawMessage
+	rawBlobFormat string
+	attachments   []EncryptedInboundAttachment
+}
+
+// encryptInboundContent encrypts an inbound message to a recipient: the full
+// raw message (View Source), the body + subject + headers, and each
+// attachment. bodyIsRaw (PGP / S/MIME) encrypts the whole raw message as the
+// body, keeping the original ciphertext. Each attachment's plaintext is
+// zeroed and released as soon as it is encrypted.
+//
+// TestInboundPayloadFitsQueue uses it to check that a message of
+// maxMessageBytes, once its large parts are stored, fits the queue (BMA-81).
+func encryptInboundContent(recipientPub *ecdh.PublicKey, kemEK *mlkem.EncapsulationKey768, rawMessage []byte, parsed *parsedMessage, bodyIsRaw bool) (*inboundContent, error) {
+	// Parse MIME structure for metadata (byte offsets, headers, content types).
+	// This enables the client to extract body/attachments directly from the raw blob.
+	rawMeta := buildRawMeta(rawMessage)
+
+	// Encrypt the full original raw RFC 5322 message for "View Source" and range access.
+	// Must happen before rawMessage is zeroed by the deferred cleanup.
+	// Uses chunked encryption for range-based decryption of large messages.
+	encryptedRaw, err := crypto.EncryptRawMessageWithMetaHybrid(recipientPub, kemEK, rawMessage, rawMeta, crypto.DefaultChunkSize)
+	if err != nil {
+		return nil, fmt.Errorf("encrypt raw message: %w", err)
+	}
+	rawBlobFormat := crypto.RawBlobFormatChunked(crypto.DefaultChunkSize)
+
+	// For PGP/S/MIME, encrypt the raw message (preserving original ciphertext);
+	// for plaintext, encrypt the parsed body.
+	var messageBody []byte
+	if bodyIsRaw {
+		messageBody = rawMessage
+	} else {
+		messageBody = parsed.Body
+	}
+
+	// Build the headers JSON from the parsed RFC 5322 headers and pass
+	// it into the encryption call so it shares the body's message key.
+	// Display names ("Alice <alice@example.com>") are preserved
+	// verbatim. The client decrypts headers + subject + body from one
+	// envelope.
+	headersJSON, hdrErr := inboundHeadersJSON(parsed, bodyIsRaw)
+	if hdrErr != nil {
+		return nil, fmt.Errorf("marshal headers: %w", hdrErr)
+	}
+	encrypted, err := crypto.EncryptMessageWithHeadersHybrid(recipientPub, kemEK, []byte(parsed.Subject), messageBody, headersJSON)
+	if err != nil {
+		return nil, fmt.Errorf("encrypt message: %w", err)
+	}
+
+	// 5b. Encrypt inbound attachments with recipient's public key.
+	// If any attachment fails to encrypt, the entire message is rejected —
+	// nothing is ever stored unencrypted.
+	//
+	// Memory optimization: process one attachment at a time using index-based
+	// access so we can nil the original Data slice after encryption. This lets
+	// GC reclaim each (potentially 25 MB) attachment before the next one is
+	// encrypted, keeping peak heap usage bounded to ~1 attachment at a time
+	// instead of accumulating all of them. Critical for the 512 MB SGX heap.
+	var encryptedAtts []EncryptedInboundAttachment
+	for i := range parsed.Attachments {
+		att := &parsed.Attachments[i]
+		metadataJSON := fmt.Sprintf(`{"filename":%q,"content_type":%q,"content_id":%q}`, att.Filename, att.ContentType, att.ContentID)
+		sizeBytes := int64(len(att.Data))
+		encAtt, encErr := crypto.EncryptMessageHybrid(recipientPub, kemEK, []byte(metadataJSON), att.Data)
+		if encErr != nil {
+			return nil, fmt.Errorf("encrypt attachment %q: %w", att.Filename, encErr)
+		}
+		// Zero and release plaintext attachment data immediately after
+		// encryption so GC can reclaim the memory before encrypting the
+		// next attachment. Using index-based access (not range copy) so
+		// the nil propagates back to the original slice element.
+		crypto.ZeroBytes(att.Data)
+		att.Data = nil
+		encryptedAtts = append(encryptedAtts, EncryptedInboundAttachment{
+			EphemeralPubkey:   encAtt.EphemeralPubkey,
+			EncryptedKey:      encAtt.EncryptedMessageKey,
+			EncryptedData:     encAtt.EncryptedBody,
+			EncryptedMetadata: encAtt.EncryptedSubject,
+			SizeBytes:         sizeBytes,
+		})
+	}
+	return &inboundContent{
+		encrypted:     encrypted,
+		raw:           encryptedRaw,
+		rawBlobFormat: rawBlobFormat,
+		attachments:   encryptedAtts,
+	}, nil
+}
+
+// inboundHeadersJSON is the headers blob encrypted with an inbound body. It
+// marks a body taken from a text/plain part as "plain", so clients render it
+// as text instead of HTML and keep its line breaks and <...> text (BMA-38).
+// A PGP/S-MIME body is the raw message, which clients handle on their own,
+// so it is not marked.
+func inboundHeadersJSON(parsed *parsedMessage, bodyIsRaw bool) ([]byte, error) {
+	h := inboundHeaders{Headers: parsed.Headers}
+	if parsed.PlainTextBody && !bodyIsRaw {
+		h.BodyFormat = "plain"
+	}
+	return json.Marshal(h)
+}
+
+// inboundHeaders is storage.MessageHeaders (the encrypted_headers JSON) plus
+// BodyFormat. It lives here, not in internal/storage, so the payment enclave,
+// which imports storage, keeps its MRENCLAVE. A test checks that with no
+// BodyFormat the JSON is exactly storage.MarshalMessageHeaders.
+type inboundHeaders struct {
+	Headers map[string][]string `json:"Headers"`
+	// BodyFormat "plain": the body is the text/plain part; empty: HTML, as
+	// for every message stored before BMA-38.
+	BodyFormat string `json:"BodyFormat,omitempty"`
 }
 
 // ProcessGroupMessage delivers an inbound message addressed to an E2E private
@@ -623,7 +661,7 @@ func (p *Pipeline) ProcessGroupMessage(ctx context.Context, from string, group *
 	// Encrypt to the GROUP public key (hybrid X25519 + ML-KEM-768).
 	groupPub, err := ecdh.X25519().NewPublicKey(group.PublicKeyX25519)
 	if err != nil {
-		return fmt.Errorf("parse group public key: %w", err)
+		return fmt.Errorf("parse group public key: %w: %w", errNoUsableKey, err)
 	}
 	var kemEK *mlkem.EncapsulationKey768
 	if len(group.PublicKeyKEM) > 0 {
@@ -641,7 +679,7 @@ func (p *Pipeline) ProcessGroupMessage(ctx context.Context, from string, group *
 	}
 	rawBlobFormat := crypto.RawBlobFormatChunked(crypto.DefaultChunkSize)
 
-	headersJSON, hdrErr := storage.MarshalMessageHeaders(parsed.Headers)
+	headersJSON, hdrErr := inboundHeadersJSON(parsed, false)
 	if hdrErr != nil {
 		return fmt.Errorf("marshal headers: %w", hdrErr)
 	}
@@ -721,9 +759,15 @@ func (p *Pipeline) ProcessGroupMessage(ctx context.Context, from string, group *
 		EncryptedRawMeta:     encryptedRaw.EncryptedMeta,
 	}
 
+	// Large parts are stored once and shared by every member's message.
+	ps := p.partStore()
+	partKeys, err := mailqueue.SpillInbound(ctx, ps, &base)
+	if err != nil {
+		return fmt.Errorf("store large parts: %w", err)
+	}
+
 	tenant := group.TenantID.String()
-	natsSubject := fmt.Sprintf("mail.inbound.%s", tenant)
-	var delivered, skipped int
+	var delivered, skipped, failed int
 	for _, m := range members {
 		// joined_at_epoch filter: a member only receives mail from epochs at or
 		// after they joined (no pre-join history). Current members satisfy this.
@@ -738,19 +782,31 @@ func (p *Pipeline) ProcessGroupMessage(ctx context.Context, from string, group *
 		msg := base // shallow copy; byte slices are shared (read-only after this point)
 		msg.TenantID = tenant
 		msg.UserID = m.MemberUserID.String()
-		data, mErr := json.Marshal(msg)
-		if mErr != nil {
-			slog.Error("marshal group inbound message", "group_id", group.GroupID, "member", m.MemberUserID, "error", mErr)
-			continue
-		}
-		if pErr := p.queue.Publish(ctx, natsSubject, data); pErr != nil {
-			slog.Error("publish group message", "group_id", group.GroupID, "member", m.MemberUserID, "error", pErr)
+		if pErr := mailqueue.PublishInbound(ctx, p.queue, &msg); pErr != nil {
+			slog.Error("publish group message", "group_id", group.GroupID, "member", m.MemberUserID, "payload", mailqueue.PayloadSize(pErr), "error", pErr)
+			if tooLarge(ps, pErr) {
+				// Every member's message is the same size: none can fit.
+				mailqueue.DeleteParts(ctx, ps, partKeys)
+				return fmt.Errorf("group %s: %w: %w", group.GroupID, errMessageTooLarge, pErr)
+			}
+			failed++
 			continue
 		}
 		delivered++
 	}
 
-	slog.Info("group message processed", "group_id", group.GroupID, "members", len(members), "delivered", delivered, "skipped", skipped, "spf", spfResult, "dkim", dkimResult, "dmarc", dmarcResult)
+	slog.Info("group message processed", "group_id", group.GroupID, "members", len(members), "delivered", delivered, "skipped", skipped, "failed", failed, "spf", spfResult, "dkim", dkimResult, "dmarc", dmarcResult)
+	if delivered == 0 {
+		mailqueue.DeleteParts(ctx, ps, partKeys)
+	}
+	// Any member who should have got the mail and did not fails the whole
+	// group delivery, so smtp-inbound answers 451 and the sender retries.
+	// Members who already got it are deduped by Message-ID in the worker.
+	// Before, failed members were only logged and the sender got 250, so
+	// their mail was lost (BMA-79).
+	if failed > 0 {
+		return fmt.Errorf("group %s: %d of %d members could not be queued", group.GroupID, failed, delivered+failed)
+	}
 	// delivered == 0 is only an error when nobody was deliberately skipped —
 	// e.g. the sender posting to a group where they're the sole member is fine
 	// (their Sent copy IS the delivery).
@@ -809,6 +865,9 @@ type parsedMessage struct {
 	Headers     map[string][]string
 	Attachments []InboundAttachment
 	CalendarICS []byte // raw text/calendar content (if present)
+	// PlainTextBody: Body is the message's text/plain part; there was no
+	// HTML part (BMA-38).
+	PlainTextBody bool
 }
 
 // addressDisplayHeaders are the header fields whose value carries a
@@ -826,11 +885,11 @@ var addressDisplayHeaders = map[string]bool{
 
 // parseMessageFull extracts subject, body, attachments, and threading headers.
 func parseMessageFull(rawMessage []byte) (*parsedMessage, error) {
-	subject, body, attachments, calendarICS, err := parseMessage(rawMessage)
+	subject, body, attachments, calendarICS, plainText, err := parseMessageBody(rawMessage)
 	if err != nil {
 		return nil, err
 	}
-	result := &parsedMessage{Subject: subject, Body: body, Attachments: attachments, CalendarICS: calendarICS}
+	result := &parsedMessage{Subject: subject, Body: body, Attachments: attachments, CalendarICS: calendarICS, PlainTextBody: plainText}
 
 	// Extract threading headers from raw message.
 	reader, err := gomail.CreateReader(bytes.NewReader(rawMessage))
@@ -866,9 +925,43 @@ func parseMessageFull(rawMessage []byte) (*parsedMessage, error) {
 // parseMessage extracts the subject, body, attachments, and any text/calendar
 // content from a raw RFC 5322 message.
 func parseMessage(rawMessage []byte) (subject string, body []byte, attachments []InboundAttachment, calendarICS []byte, err error) {
+	subject, body, attachments, calendarICS, _, err = parseMessageBody(rawMessage)
+	return subject, body, attachments, calendarICS, err
+}
+
+// maxPartBytes bounds one decoded MIME part. Base64, quoted-printable and
+// 7bit/8bit/binary never make a part larger than the email, which the
+// receiver caps at maxMessageBytes; but go-message converts a text part in a
+// legacy charset to UTF-8, and that can triple it (a single-byte Thai or
+// Cyrillic character becomes two or three UTF-8 bytes, an invalid byte the
+// three-byte U+FFFD). So no part of an email the receiver accepts reaches
+// this bound. A var so a test can lower it.
+var maxPartBytes int64 = 3 * maxMessageBytes
+
+// errPartTooLarge: a decoded MIME part is larger than maxPartBytes.
+var errPartTooLarge = errors.New("MIME part larger than the part size limit")
+
+// readPart reads a decoded MIME part whole, or refuses it past maxPartBytes;
+// it never keeps a part cut short. parseMessageBody then refuses the whole
+// email (552) rather than deliver it without the part. Text parts used to be
+// cut at 10 MiB and attachments at 25 MiB without a word (BMA-81).
+func readPart(r io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxPartBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxPartBytes {
+		return nil, errPartTooLarge
+	}
+	return data, nil
+}
+
+// parseMessageBody is parseMessage that also reports whether the body is
+// the text/plain part (no HTML part was found).
+func parseMessageBody(rawMessage []byte) (subject string, body []byte, attachments []InboundAttachment, calendarICS []byte, plainText bool, err error) {
 	reader, err := gomail.CreateReader(bytes.NewReader(rawMessage))
 	if err != nil {
-		return "", nil, nil, nil, fmt.Errorf("create mail reader: %w", err)
+		return "", nil, nil, nil, false, fmt.Errorf("create mail reader: %w", err)
 	}
 	defer reader.Close()
 
@@ -883,7 +976,6 @@ func parseMessage(rawMessage []byte) (subject string, body []byte, attachments [
 	// (multipart/alternative). This avoids concatenating both parts into
 	// an unreadable mess.
 	var textBody, htmlBody []byte
-	const maxAttachmentSize = 25 * 1024 * 1024 // 25MB per attachment
 
 	for {
 		part, err := reader.NextPart()
@@ -897,8 +989,12 @@ func parseMessage(rawMessage []byte) (subject string, body []byte, attachments [
 		switch h := part.Header.(type) {
 		case *gomail.InlineHeader:
 			ct, _, _ := h.ContentType()
-			partBody, readErr := io.ReadAll(io.LimitReader(part.Body, 10*1024*1024))
+			partBody, readErr := readPart(part.Body)
+			if errors.Is(readErr, errPartTooLarge) {
+				return "", nil, nil, nil, false, fmt.Errorf("%w: %w", errMessageTooLarge, readErr)
+			}
 			if readErr != nil {
+				slog.Warn("failed to read inline part", "content_type", ct, "error", readErr)
 				continue
 			}
 			if ct == "text/html" {
@@ -935,7 +1031,10 @@ func parseMessage(rawMessage []byte) (subject string, body []byte, attachments [
 			if ct == "" {
 				ct = "application/octet-stream"
 			}
-			data, readErr := io.ReadAll(io.LimitReader(part.Body, maxAttachmentSize))
+			data, readErr := readPart(part.Body)
+			if errors.Is(readErr, errPartTooLarge) {
+				return "", nil, nil, nil, false, fmt.Errorf("%w: %w", errMessageTooLarge, readErr)
+			}
 			if readErr != nil {
 				slog.Warn("failed to read attachment", "filename", filename, "error", readErr)
 				continue
@@ -957,12 +1056,13 @@ func parseMessage(rawMessage []byte) (subject string, body []byte, attachments [
 		body = htmlBody
 	} else if textBody != nil {
 		body = textBody
+		plainText = true
 	} else {
 		// Fallback: read raw body after headers.
 		body = extractRawBody(rawMessage)
 	}
 
-	return subject, body, attachments, calendarICS, nil
+	return subject, body, attachments, calendarICS, plainText, nil
 }
 
 // extractRawBody extracts the body from a raw message by finding the blank line
@@ -1144,55 +1244,59 @@ func (p *Pipeline) evalRulesIntoDecisions(ctx context.Context, user *storage.Use
 		if !rule.Enabled {
 			continue
 		}
-		conditions := decodeRuleJSON[ruleCondition](rule.ConditionsEncrypted)
+		conditions, matchAny, wrapped := decodeRuleConditions(rule.ConditionsEncrypted)
 		if len(conditions) == 0 {
 			continue
 		}
 		allMatch := true
+		anyMatch := false
 		hasServerCondition := false
+		hasContentCondition := false
 		for _, c := range conditions {
+			var ok bool
 			switch c.Field {
 			case "from":
-				hasServerCondition = true
 				val := strings.ToLower(c.Value)
 				from := strings.ToLower(fromAddr)
 				switch c.Operator {
 				case "contains":
-					if !strings.Contains(from, val) {
-						allMatch = false
-					}
+					ok = strings.Contains(from, val)
 				case "equals":
-					if from != val {
-						allMatch = false
-					}
-				default:
-					allMatch = false
+					ok = from == val
 				}
 			case "has_attachment":
-				hasServerCondition = true
-				if !hasAttachments {
-					allMatch = false
-				}
+				ok = hasAttachments
 			case "size_gt":
-				hasServerCondition = true
 				threshold, _ := strconv.ParseInt(c.Value, 10, 64)
-				if sizeBytes <= threshold*1024 {
-					allMatch = false
-				}
+				ok = sizeBytes > threshold*1024
 			case "size_lt":
-				hasServerCondition = true
 				threshold, _ := strconv.ParseInt(c.Value, 10, 64)
-				if sizeBytes >= threshold*1024 {
-					allMatch = false
-				}
-			case "subject", "body", "to", "cc":
-				// Content-based — server can't decrypt; client evaluates these.
-				continue
+				ok = sizeBytes < threshold*1024
 			default:
+				// Content-based (subject, body, to, cc, dates) — server
+				// can't decrypt; client evaluates these.
+				hasContentCondition = true
 				continue
 			}
+			hasServerCondition = true
+			if ok {
+				anyMatch = true
+			} else {
+				allMatch = false
+			}
 		}
-		if !hasServerCondition || !allMatch {
+		// "Match any": one server-checked condition is enough. When none
+		// matches, a content condition may still match; the client
+		// decides then (BMA-62).
+		if !hasServerCondition || (matchAny && !anyMatch) || (!matchAny && !allMatch) {
+			continue
+		}
+		// A wrapped "all" rule with a content condition can't be decided
+		// here; leave it to the client. The server could not read this
+		// shape before BMA-62, so it never applied such rules on the
+		// server-checked part alone. Bare-array rules keep their old
+		// behaviour, which does.
+		if wrapped && !matchAny && hasContentCondition {
 			continue
 		}
 
@@ -1222,6 +1326,32 @@ func (p *Pipeline) evalRulesIntoDecisions(ctx context.Context, user *storage.Use
 		return // first matching rule wins
 	}
 	_ = ctx // referenced unconditionally above; placate the linter if any branch is dropped
+}
+
+// storedRuleConditions is the shape web and mobile store rule conditions
+// in: {"conditions": [...], "match_mode": "all"|"any"}. Rules web saved
+// before BMA-62 are a bare condition array, which means "match all".
+type storedRuleConditions struct {
+	Conditions []ruleCondition `json:"conditions"`
+	MatchMode  string          `json:"match_mode"`
+}
+
+// decodeRuleConditions reads a rule's conditions in either stored shape.
+// It reports whether the rule matches on any condition, and whether it
+// was stored in the wrapped shape (BMA-62).
+func decodeRuleConditions(raw []byte) (conditions []ruleCondition, matchAny, wrapped bool) {
+	if conds := decodeRuleJSON[ruleCondition](raw); conds != nil {
+		return conds, false, false
+	}
+	data := raw
+	if decoded, err := base64.StdEncoding.DecodeString(string(raw)); err == nil {
+		data = decoded
+	}
+	var stored storedRuleConditions
+	if err := json.Unmarshal(data, &stored); err != nil {
+		return nil, false, false
+	}
+	return stored.Conditions, stored.MatchMode == "any", true
 }
 
 // decodeRuleJSON decodes the base64-encoded JSON the frontend stores in
@@ -1284,18 +1414,7 @@ func (p *Pipeline) maybeSendAutoReply(ctx context.Context, recipient *storage.Us
 	}
 	rfcMsgID := fmt.Sprintf("<%s@%s>", uuid.New().String(), msgDomain)
 
-	type outboundPayload struct {
-		ToAddress        string `json:"to_address"`
-		SenderAddress    string `json:"sender_address"`
-		EncryptedBody    string `json:"encrypted_body"`
-		EncryptedSubject string `json:"encrypted_subject"`
-		TenantID         string `json:"tenant_id"`
-		EncryptionType   string `json:"encryption_type"`
-		RFCMessageID     string `json:"rfc_message_id"`
-		InReplyTo        string `json:"in_reply_to,omitempty"`
-		SenderUserID     string `json:"sender_user_id"`
-	}
-	payload := outboundPayload{
+	payload := mailqueue.OutboundMessage{
 		ToAddress:        senderAddress,
 		SenderAddress:    recipient.Address,
 		EncryptedBody:    base64.StdEncoding.EncodeToString([]byte(ar.Body)),
@@ -1306,13 +1425,7 @@ func (p *Pipeline) maybeSendAutoReply(ctx context.Context, recipient *storage.Us
 		InReplyTo:        originalMessageID,
 		SenderUserID:     recipient.UserID.String(),
 	}
-	payloadBytes, err := json.Marshal(payload)
-	if err != nil {
-		slog.Error("auto_reply_marshal", "error", err)
-		return
-	}
-	natsSubject := fmt.Sprintf("mail.outbound.%s", recipient.TenantID)
-	if err := p.queue.Publish(ctx, natsSubject, payloadBytes); err != nil {
+	if err := mailqueue.PublishOutbound(ctx, p.queue, &payload); err != nil {
 		slog.Error("auto_reply_publish", "error", err)
 		return
 	}

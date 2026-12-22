@@ -40,6 +40,18 @@ import (
 // within this window (BMA-46). Before, a 60 s age limit deleted it.
 const streamMaxAge = 7 * 24 * time.Hour
 
+// StreamMaxAge is streamMaxAge for other packages. No consumer handles a
+// message older than it (verifyMessage), so anything a message refers to is
+// unused once the message is this old (mailqueue.TempPartMaxAge).
+const StreamMaxAge = streamMaxAge
+
+// ProductionMaxPayload is the largest message production NATS accepts:
+// max_payload in deploy/nats-production.conf (31MB = 32,505,856 bytes,
+// BMA-68). A test pins the config file to this value. mailqueue refuses to
+// publish a larger message; large inbound mail travels as blob references
+// instead (BMA-81).
+const ProductionMaxPayload = 31 * 1024 * 1024
+
 // Stream definitions. MaxAge trims acked and stale messages; without it the
 // streams (limits retention) kept every message until the server's storage
 // cap, at which point all publishing fails (BMA-46).

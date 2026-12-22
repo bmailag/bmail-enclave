@@ -6,9 +6,11 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"syscall"
@@ -21,6 +23,7 @@ import (
 	"github.com/bmailag/bmail/internal/config"
 	"github.com/bmailag/bmail/internal/crypto"
 	"github.com/bmailag/bmail/internal/gateway"
+	"github.com/bmailag/bmail/internal/mailqueue"
 	"github.com/bmailag/bmail/internal/peer"
 	"github.com/bmailag/bmail/internal/queue"
 	"github.com/bmailag/bmail/internal/smtp"
@@ -56,6 +59,62 @@ func main() {
 	if err := run(); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// partStoreFromEnv connects to the blob storage in MINIO_*. Message parts
+// are ciphertext, but the connection must still be TLS unless the storage
+// runs on this host.
+func partStoreFromEnv() (*storage.BlobStore, error) {
+	endpoint := os.Getenv("MINIO_ENDPOINT")
+	access, secret := os.Getenv("MINIO_ACCESS_KEY"), os.Getenv("MINIO_SECRET_KEY")
+	if endpoint == "" || access == "" || secret == "" {
+		return nil, errors.New("MINIO_ENDPOINT, MINIO_ACCESS_KEY or MINIO_SECRET_KEY is not set")
+	}
+	useSSL := os.Getenv("MINIO_USE_SSL") == "true"
+	if !useSSL && !isLoopbackEndpoint(endpoint) {
+		return nil, fmt.Errorf("MINIO_USE_SSL is not true for %s, which is not on this host", endpoint)
+	}
+	return storage.NewBlobStore(endpoint, access, secret, useSSL)
+}
+
+// probeRetryInterval is how long enablePartStore waits between probes.
+var probeRetryInterval = time.Minute
+
+// enablePartStore gives p its blob storage once a store/read/delete probe
+// passes, retrying until it does: storage unreachable at startup (a deploy
+// restart, a network blip) must not leave large mail failing with 451 until
+// the next restart.
+func enablePartStore(ctx context.Context, p interface{ SetPartStore(mailqueue.PartStore) }, ps mailqueue.PartStore) {
+	for attempt := 1; ; attempt++ {
+		pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		err := mailqueue.ProbePartStore(pctx, ps)
+		cancel()
+		if err == nil {
+			p.SetPartStore(ps)
+			slog.Info("blob storage ready for large message parts", "attempt", attempt)
+			return
+		}
+		slog.Error("blob storage probe failed; mail too large for the queue fails with 451 until it passes",
+			"attempt", attempt, "retry_in", probeRetryInterval, "error", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(probeRetryInterval):
+		}
+	}
+}
+
+// isLoopbackEndpoint reports whether a host:port endpoint is on this host.
+func isLoopbackEndpoint(endpoint string) bool {
+	host := endpoint
+	if h, _, err := net.SplitHostPort(endpoint); err == nil {
+		host = h
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func generateCSR() error {
@@ -129,24 +188,15 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("generate SMTP TLS config: %v", err)
 	}
-	// TLS 1.3 minimum: eliminates CBC mode ciphers and ensures forward secrecy.
-	// Senders unable to negotiate TLS 1.3 fall back to plaintext delivery, which
-	// the enclave encrypts immediately. Override with SMTP_MIN_TLS_VERSION=1.2.
-	smtpTLSConfig.MinVersion = tls.VersionTLS13
-	if os.Getenv("SMTP_MIN_TLS_VERSION") == "1.2" {
-		smtpTLSConfig.MinVersion = tls.VersionTLS12
-		// Restrict TLS 1.2 to AEAD-only cipher suites.
-		// CBC mode suites are excluded to prevent padding oracle attacks (POODLE, Lucky13).
-		smtpTLSConfig.CipherSuites = []uint16{
-			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-			tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-			tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-			tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-			tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-		}
-		slog.Warn("SMTP using TLS 1.2 minimum with AEAD-only cipher suites (override via SMTP_MIN_TLS_VERSION)")
+	// TLS 1.2 and 1.3, AEAD ciphers only (see applySMTPTLSPolicy).
+	// SMTP_MIN_TLS_VERSION=1.3 requires TLS 1.3.
+	tlsSetting := os.Getenv("SMTP_MIN_TLS_VERSION")
+	if err := applySMTPTLSPolicy(smtpTLSConfig, tlsSetting); err != nil {
+		slog.Error("invalid TLS setting; using the default, TLS 1.2 minimum", "error", err)
+		_ = applySMTPTLSPolicy(smtpTLSConfig, "")
 	}
+	logRefusedStartTLS(smtpTLSConfig)
+	slog.Info("SMTP TLS policy", "min_version", tls.VersionName(smtpTLSConfig.MinVersion))
 	slog.Info("SMTP TLS ready", "hostname", smtpHostname, "pubkey_bytes", len(tlsPub))
 
 	// --- Receipt signing key via TEE (seal/unseal for persistence) ---
@@ -275,6 +325,15 @@ func run() error {
 	// key + fans to members; the receiver accepts group addresses at RCPT.
 	groupStore := storage.NewGroupStore(db)
 	pipeline.SetGroupStore(groupStore)
+
+	// Blob storage for the parts of large messages, which go to the worker
+	// as references instead of inside the queue message (BMA-81). Without
+	// it, mail too large for the queue fails with 451.
+	if bs, err := partStoreFromEnv(); err != nil {
+		slog.Error("no blob storage for large messages; mail too large for the queue will fail with 451", "error", err)
+	} else {
+		go enablePartStore(ctx, pipeline, bs)
+	}
 
 	// Optional Redis for publishing calendar_event_updated SSE events
 	// when an inbound ICS REPLY changes an attendee's status — lets
